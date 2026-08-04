@@ -1,0 +1,51 @@
+[package]
+name = "rstdl"
+version = "0.1.0"
+edition = "2024"
+description = "An IDM-style download manager for the terminal: multi-connection HTTP with resume, torrents & magnet links, and a browser-trigger API."
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.104"
+axum = "0.8"
+bytes = "1.12.1"
+clap = { version = "4.6.5", features = ["derive"] }
+crossterm = "0.28"
+dirs = "6.0.0"
+futures-util = "0.3.33"
+librqbit = "8.1.1"
+notify-rust = "4"
+percent-encoding = "2"
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "rustls-tls", "gzip"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+thiserror = "2.0.19"
+tokio = { version = "1.53.1", features = ["full"] }
+tokio-util = { version = "0.7.19", features = ["rt"] }
+toml = "1.1.4"
+tower-http = { version = "0.7.0", features = ["cors"] }
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+url = "2.5.8"
+
+# librqbit's `native-tls` (reqwest defaults) and `crypto-hash` need OpenSSL on
+# Linux. Dev builds use the system OpenSSL; release builds enable
+# `vendored-openssl` (in the release workflow) to compile it from source so the
+# shipped binaries are self-contained — including fully static `*-musl` builds
+# that run on any distro. macOS uses Security.framework and Windows uses
+# schannel, so this only affects Linux.
+[features]
+default = []
+# Compile a bundled OpenSSL into the binary (Linux only). Requires a complete
+# `perl` + a C toolchain for the target; CI's ubuntu runners have both.
+vendored-openssl = ["openssl/vendored"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+openssl = { version = "0.10", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>rstdl</title>
+  <style>
+    body { width: 280px; margin: 0; padding: 12px; font: 13px/1.4 system-ui, sans-serif; color: #e8e8f0; background: #171726; }
+    h1 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 16px; }
+    h1 img { width: 22px; height: 22px; }
+    #status { padding: 6px 8px; border-radius: 6px; margin-bottom: 10px; font-size: 12px; }
+    #status.on { background: #14351f; color: #6ee7a0; }
+    #status.off { background: #3a1a1a; color: #f0a0a0; }
+    label.row { display: flex; align-items: center; gap: 6px; margin: 6px 0; }
+    .modes { display: flex; gap: 12px; margin: 4px 0 8px; }
+    .modes label { display: flex; align-items: center; gap: 4px; }
+    input[type="text"] { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #3a3a52; border-radius: 6px; background: #22223a; color: #fff; }
+    button { width: 100%; margin-top: 8px; padding: 7px; border: 0; border-radius: 6px; background: #5b5bd6; color: #fff; font-weight: 600; cursor: pointer; }
+    button:hover { background: #6a6ae0; }
+    .hint { margin: 10px 0 0; color: #9a9ab0; font-size: 11px; }
+    details { margin-top: 8px; }
+    summary { cursor: pointer; color: #9a9ab0; font-size: 11px; }
+    textarea { width: 100%; box-sizing: border-box; margin-top: 4px; font: 11px monospace; background: #22223a; color: #ccc; border: 1px solid #3a3a52; border-radius: 6px; padding: 4px; }
+  </style>
+</head>
+<body>
+  <h1><img src="icons/icon48.png" alt="" /> rstdl</h1>
+  <div id="status">checking…</div>
+
+  <label class="row"><input type="checkbox" id="enabled" checked /> Intercept downloads</label>
+  <label class="row"><input type="checkbox" id="browserNotify" checked /> Browser notifications (Completed / Failed / Corrupt)</label>
+  <div class="modes">
+    <label><input type="radio" name="mode" value="extensions" checked /> Files only</label>
+    <label><input type="radio" name="mode" value="all" /> Everything</label>
+  </div>
+
+  <input type="text" id="url" placeholder="URL or magnet link" />
+  <button id="add">Send to rstdl</button>
+
+  <details>
+    <summary>File extensions to intercept</summary>
+    <textarea id="extensions" rows="3"></textarea>
+  </details>
+
+  <p class="hint">Tip: right-click a link → “Download with rstdl”.<br />Start the app with <code>rstdl</code> or <code>rstdl serve</code>.</p>
+
+  <script src="popup.js"></script>
+</body>
+</html>

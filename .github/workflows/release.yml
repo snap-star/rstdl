@@ -1,0 +1,162 @@
+name: Release
+
+# Builds prebuilt binaries for Linux, macOS and Windows and attaches them to a
+# GitHub Release. Triggered by pushing a `v*` tag:
+#
+#     git tag v0.1.0 && git push origin v0.1.0
+#
+# Artifacts are named for `cargo-binstall` compatibility
+# (e.g. rstdl-x86_64-unknown-linux-musl.tar.gz with the binary at the archive
+# root), and each archive also bundles the Chrome extension and docs.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: # manual trigger: builds artifacts only (no release)
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: lint + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
+  build:
+    name: build (${{ matrix.name }})
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            feature: vendored-openssl
+            apt: musl-tools
+            cc_env: ""
+            linker_env: ""
+          - name: linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            feature: vendored-openssl
+            apt: gcc-aarch64-linux-gnu
+            cc_env: CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          - name: macos-universal
+            os: macos-14
+            target: aarch64-apple-darwin
+            feature: ""
+            apt: ""
+            cc_env: ""
+            linker_env: ""
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            feature: ""
+            apt: ""
+            cc_env: ""
+            linker_env: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        shell: bash
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -eu
+          FEAT=""
+          if [ -n "${{ matrix.feature }}" ]; then FEAT="--features ${{ matrix.feature }}"; fi
+          if [ "${{ matrix.name }}" = "macos-universal" ]; then
+            # Build both Apple targets and merge into a single universal2 binary.
+            rustup target add x86_64-apple-darwin
+            cargo build --release --target aarch64-apple-darwin $FEAT
+            cargo build --release --target x86_64-apple-darwin $FEAT
+            mkdir -p dist/universal-apple-darwin
+            lipo -create -output dist/universal-apple-darwin/rstdl \
+              target/aarch64-apple-darwin/release/rstdl \
+              target/x86_64-apple-darwin/release/rstdl
+          else
+            cargo build --release --target ${{ matrix.target }} $FEAT
+          fi
+
+      - name: Package (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          if [ "${{ matrix.name }}" = "macos-universal" ]; then
+            ART=universal-apple-darwin; BIN=dist/universal-apple-darwin/rstdl
+          else
+            ART=${{ matrix.target }}; BIN=target/${{ matrix.target }}/release/rstdl
+          fi
+          STAGE="$RUNNER_TEMP/stage"
+          rm -rf "$STAGE"; mkdir -p "$STAGE"
+          cp "$BIN" "$STAGE/rstdl"
+          cp -r extension "$STAGE/extension"
+          cp README.md LICENSE "$STAGE/"
+          mkdir -p dist
+          tar -C "$STAGE" -czf "dist/rstdl-$ART.tar.gz" .
+          (cd dist && sha256sum "rstdl-$ART.tar.gz" > "rstdl-$ART.tar.gz.sha256")
+
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $Art = "${{ matrix.target }}"
+          $Stage = Join-Path $env:RUNNER_TEMP "stage"
+          Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $Stage | Out-Null
+          Copy-Item "target/$Art/release/rstdl.exe" (Join-Path $Stage "rstdl.exe")
+          Copy-Item -Recurse extension (Join-Path $Stage "extension")
+          Copy-Item README.md, LICENSE $Stage
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath "dist/rstdl-$Art.zip" -Force
+          $Hash = (Get-FileHash -Algorithm SHA256 "dist/rstdl-$Art.zip").Hash.ToLower()
+          "$Hash  rstdl-$Art.zip" | Set-Content "dist/rstdl-$Art.zip.sha256"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rstdl-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
