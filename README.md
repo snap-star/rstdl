@@ -25,13 +25,13 @@ Intel & Apple Silicon) and **Windows** (x86_64).
 **Linux & macOS** (one line):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/snap-star/rstdl/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/snap-star/rstdl/master/scripts/install.sh | sh
 ```
 
 **Windows** (PowerShell, one line):
 
 ```powershell
-irm https://raw.githubusercontent.com/snap-star/rstdl/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/snap-star/rstdl/master/scripts/install.ps1 | iex
 ```
 
 The installers detect your OS/arch, verify the sha256 checksum, drop the
