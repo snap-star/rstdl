@@ -1,6 +1,6 @@
 [package]
 name = "rstdl"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 description = "An IDM-style download manager for the terminal: multi-connection HTTP with resume, torrents & magnet links, and a browser-trigger API."
 license = "MIT"

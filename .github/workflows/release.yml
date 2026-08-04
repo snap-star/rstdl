@@ -119,7 +119,15 @@ jobs:
           cp README.md LICENSE "$STAGE/"
           mkdir -p dist
           tar -C "$STAGE" -czf "dist/rstdl-$ART.tar.gz" .
-          (cd dist && sha256sum "rstdl-$ART.tar.gz" > "rstdl-$ART.tar.gz.sha256")
+          # sha256sum is GNU coreutils (missing on macOS); shasum covers it.
+          # Both emit the same "<hash>  <name>" format, so the .sha256 files
+          # stay verifiable by both install.sh (sha256sum -c / shasum -a 256 -c).
+          if command -v sha256sum >/dev/null 2>&1; then
+            SHA=sha256sum
+          else
+            SHA="shasum -a 256"
+          fi
+          (cd dist && $SHA "rstdl-$ART.tar.gz" > "rstdl-$ART.tar.gz.sha256")
 
       - name: Package (windows)
         if: runner.os == 'Windows'
