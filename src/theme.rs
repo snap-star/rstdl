@@ -322,8 +322,10 @@ mod tests {
 
     #[test]
     fn theme_falls_back_on_bad_entries() {
-        let mut cfg = ThemeConfig::default();
-        cfg.events = Some("not-a-color".into());
+        let cfg = ThemeConfig {
+            events: Some("not-a-color".into()),
+            ..ThemeConfig::default()
+        };
         let theme = Theme::from(&cfg);
         assert_eq!(theme.events, Color::DarkGray); // default fallback
         assert_eq!(theme.title, Color::LightCyan);
@@ -331,8 +333,10 @@ mod tests {
 
     #[test]
     fn theme_resolves_custom_values() {
-        let mut cfg = ThemeConfig::default();
-        cfg.events = Some("#ff00ff".into());
+        let cfg = ThemeConfig {
+            events: Some("#ff00ff".into()),
+            ..ThemeConfig::default()
+        };
         let theme = Theme::from(&cfg);
         assert_eq!(theme.events, Color::Rgb(255, 0, 255));
     }
