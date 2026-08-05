@@ -1238,8 +1238,8 @@ mod tests {
         .unwrap();
 
         // Write two part files with known sizes
-        std::fs::write(sd.join("part.0"), &vec![0u8; 60]).unwrap();
-        std::fs::write(sd.join("part.1"), &vec![0u8; 40]).unwrap();
+        std::fs::write(sd.join("part.0"), vec![0u8; 60]).unwrap();
+        std::fs::write(sd.join("part.1"), vec![0u8; 40]).unwrap();
 
         let recovered = engine.recover_from_disk(&dir).await;
         assert_eq!(recovered.len(), 1);
@@ -1322,8 +1322,8 @@ mod tests {
         )
         .unwrap();
 
-        std::fs::write(sd.join("part.0"), &vec![0u8; 100]).unwrap();
-        std::fs::write(sd.join("part.1"), &vec![0u8; 50]).unwrap();
+        std::fs::write(sd.join("part.0"), vec![0u8; 100]).unwrap();
+        std::fs::write(sd.join("part.1"), vec![0u8; 50]).unwrap();
 
         let item = register_test_item(&engine, meta, sd.clone());
         item.set_status(DlStatus::Merging);
