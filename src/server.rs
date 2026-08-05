@@ -39,6 +39,7 @@ pub async fn serve(mgr: Arc<Manager>) -> Result<()> {
         .route("/events", get(events))
         .route("/download", post(add_download))
         .route("/torrent", post(add_torrent))
+        .route("/stop-seeding", post(stop_seeding))
         .layer(CorsLayer::permissive())
         .with_state(mgr.clone());
 
@@ -56,6 +57,7 @@ async fn root() -> &'static str {
     "rstdl local API\n\
      POST /download  { url, filename?, referer?, cookie?, user_agent? }\n\
      POST /torrent   { url } (magnet / .torrent URL) or raw .torrent bytes\n\
+     POST /stop-seeding  pause all seeding (completed) torrents\n\
      GET  /status\n\
      GET  /items\n\
      GET  /events?since=N   notification events with seq > N\n"
@@ -162,6 +164,15 @@ async fn add_torrent(
     match mgr.add_torrent_bytes(body).await {
         Ok(id) => Ok(Json(json!({ "ok": true, "id": id }))),
         Err(e) => Err(bad(&e.to_string())),
+    }
+}
+
+async fn stop_seeding(
+    State(mgr): State<Arc<Manager>>,
+) -> Json<Value> {
+    match mgr.stop_seeding().await {
+        Ok(count) => Json(json!({ "ok": true, "paused": count })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
     }
 }
 

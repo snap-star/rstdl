@@ -160,6 +160,25 @@ impl TorrentEngine {
             .context("error removing torrent")
     }
 
+    /// Pause all finished torrents that are currently seeding.
+    /// Returns the number of torrents paused.
+    pub async fn stop_seeding(&self) -> Result<usize> {
+        let ids: Vec<usize> = self
+            .session
+            .with_torrents(|it| {
+                it.filter(|(_, h)| h.stats().finished && !h.is_paused())
+                    .map(|(id, _)| id)
+                    .collect()
+            });
+        let mut count = 0;
+        for id in ids {
+            if self.pause(id).await.is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     pub async fn stop(&self) {
         self.session.stop().await;
     }

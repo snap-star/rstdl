@@ -70,6 +70,11 @@ enum Cmd {
         #[arg(long, short = 'p')]
         port: Option<u16>,
     },
+    /// Stop seeding all completed torrents on a running rstdl
+    StopSeeding {
+        #[arg(long, short = 'p')]
+        port: Option<u16>,
+    },
     /// Show config / state paths
     Config,
 }
@@ -91,6 +96,7 @@ async fn main() -> Result<()> {
             port,
         }) => cli_add(&url, filename, referer, cookie, port).await,
         Some(Cmd::List { port }) => cli_list(port).await,
+        Some(Cmd::StopSeeding { port }) => cli_stop_seeding(port).await,
         Some(Cmd::Config) => {
             println!("config dir : {}", Config::config_dir().display());
             println!("state dir  : {}", Config::state_dir().display());
@@ -265,6 +271,28 @@ async fn cli_list(port: Option<u16>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn cli_stop_seeding(port: Option<u16>) -> Result<()> {
+    let port = default_port(port).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/stop-seeding"))
+        .send()
+        .await
+        .with_context(|| {
+            format!(
+                "cannot reach rstdl on port {port}. Start it first: `rstdl` (TUI) or `rstdl serve`"
+            )
+        })?;
+    let json: serde_json::Value = resp.json().await?;
+    if json["ok"] == true {
+        let paused = json["paused"].as_u64().unwrap_or(0);
+        println!("stopped seeding {paused} torrent(s)");
+        Ok(())
+    } else {
+        bail!("server error: {}", json["error"])
+    }
 }
 
 fn is_torrent_url(url: &str) -> bool {

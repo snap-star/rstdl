@@ -312,6 +312,16 @@ impl Manager {
         }
     }
 
+    /// Pause all finished torrents that are currently seeding.
+    pub async fn stop_seeding(&self) -> Result<usize> {
+        let count = self.torrents.stop_seeding().await?;
+        if count > 0 {
+            self.events
+                .push(format!("Stopped seeding {count} torrent(s)"));
+        }
+        Ok(count)
+    }
+
     pub fn server_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.cfg.browser_port)
     }

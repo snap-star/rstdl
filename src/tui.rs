@@ -117,6 +117,7 @@ impl Tui {
                 self.input_buf.clear();
             }
             KeyCode::Char('p') | KeyCode::Enter => self.toggle_selected(),
+            KeyCode::Char('s') => self.stop_seeding_selected(),
             KeyCode::Char('d') => self.remove_selected(),
             KeyCode::Char('u') => self.toggle_units(),
             KeyCode::Char('t') => self.cycle_theme(),
@@ -236,6 +237,20 @@ impl Tui {
             let mgr = self.mgr.clone();
             tokio::spawn(async move {
                 mgr.toggle_pause(&item).await;
+            });
+        }
+    }
+
+    fn stop_seeding_selected(&self) {
+        if let Some(item) = self.selected().cloned()
+            && item.kind == ItemKind::Torrent && item.status == "Seeding"
+        {
+            let mgr = self.mgr.clone();
+            let events = self.mgr.events.clone();
+            tokio::spawn(async move {
+                if mgr.torrents.pause(item.id).await.is_ok() {
+                    events.push(format!("Stopped seeding: {}", item.name));
+                }
             });
         }
     }
@@ -507,7 +522,7 @@ impl Tui {
             Style::default().fg(self.theme.dim),
         ));
         let keys = Line::from(
-            " a:add   p:play/pause   d:delete   u:units   t:theme   r:reload   ↑/↓:select   g/G:top/bottom   q:quit "
+            " a:add   p:play/pause   s:stop-seeding   d:delete   u:units   t:theme   r:reload   ↑/↓:select   g/G:top/bottom   q:quit "
                 .to_string(),
         );
         let input = Line::from(Span::styled(
