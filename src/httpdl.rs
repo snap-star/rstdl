@@ -942,8 +942,10 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut cfg = Config::default();
-        cfg.download_dir = dir.to_string_lossy().into_owned();
+        let cfg = Config {
+            download_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
         let engine = Arc::new(HttpEngine::new(Arc::new(cfg)).expect("engine"));
         (engine, dir)
     }
