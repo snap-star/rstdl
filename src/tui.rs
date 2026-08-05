@@ -93,17 +93,25 @@ impl Tui {
     }
 
     fn refresh(&mut self) {
+        let old_items = std::mem::take(&mut self.items);
         self.items = self.mgr.snapshot();
         self.events = self.mgr.events.recent(4);
         self.refresh_toast();
         // Resolve the tracked selection key to a current index.
         if let Some((kind, id)) = self.selected_key {
-            if let Some(idx) = self.items.iter().position(|i| i.kind == kind && i.id == id) {
-                // Keep the resolved index — nothing to do, it's already correct.
-                let _ = idx;
+            if let Some(_idx) = self.items.iter().position(|i| i.kind == kind && i.id == id) {
+                // Selection still exists — nothing to do.
             } else {
-                // Selected item no longer exists; fall back to the last position.
-                self.selected_key = None;
+                // Selected item disappeared (e.g. removed); stay on the same
+                // row by selecting whatever now sits at the old position, so
+                // the cursor doesn't jump back to the top.
+                let old_idx = old_items.iter().position(|i| i.kind == kind && i.id == id);
+                let pos = old_idx.unwrap_or(0).min(self.items.len().saturating_sub(1));
+                if let Some(item) = self.items.get(pos) {
+                    self.selected_key = Some((item.kind, item.id));
+                } else {
+                    self.selected_key = None;
+                }
             }
         }
         // If nothing selected but items exist, select the first one.
@@ -275,18 +283,10 @@ impl Tui {
     }
 
     fn stop_seeding_selected(&self) {
-        if let Some(item) = self.selected().cloned()
-            && item.kind == ItemKind::Torrent
-            && item.status == "Seeding"
-        {
-            let mgr = self.mgr.clone();
-            let events = self.mgr.events.clone();
-            tokio::spawn(async move {
-                if mgr.torrents.pause(item.id).await.is_ok() {
-                    events.push(format!("Stopped seeding: {}", item.name));
-                }
-            });
-        }
+        let mgr = self.mgr.clone();
+        tokio::spawn(async move {
+            let _ = mgr.stop_seeding().await;
+        });
     }
 
     fn remove_selected(&mut self) {
@@ -295,9 +295,8 @@ impl Tui {
             tokio::spawn(async move {
                 mgr.remove(&item).await;
             });
-            // After removal, the list will shrink on next refresh. Clear
-            // the key so refresh() picks a new default selection.
-            self.selected_key = None;
+            // The selection resolves again on the next refresh; the removed
+            // item's old position keeps the cursor on the neighbouring row.
         }
     }
 
@@ -558,16 +557,22 @@ impl Tui {
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
         // Line 1: keybindings (or the URL input bar in add mode).
         // Line 2: current mode indicators.
+        let created = self
+            .selected()
+            .and_then(|i| i.created)
+            .map(|c| format!("    created: {}", fmt_created(c)))
+            .unwrap_or_default();
         let status = Line::from(Span::styled(
             format!(
-                " theme:{}    units:{} ({})",
+                " theme:{}    units:{} ({}){}",
                 self.preset,
                 self.units,
                 if self.units == Units::Binary {
                     "KiB/s"
                 } else {
                     "KB/s"
-                }
+                },
+                created
             ),
             Style::default().fg(self.theme.dim),
         ));
@@ -610,7 +615,7 @@ fn truncate_mid(s: &str, max: usize) -> String {
     if s.width() <= max {
         return s.to_string();
     }
-    let half = (max.saturating_sub(3)) / 2;
+    let half = (max.saturating_sub(1)) / 2;
     // Take chars by display width, not char count.
     let mut taken = 0usize;
     let mut start = String::new();
@@ -634,6 +639,29 @@ fn truncate_mid(s: &str, max: usize) -> String {
     }
     let end: String = end.chars().rev().collect();
     format!("{start}…{end}")
+}
+
+/// Format a unix timestamp as a compact UTC date (`YYYY-MM-DD HH:MM`),
+/// without pulling in a datetime crate.
+fn fmt_created(unix: u64) -> String {
+    let secs = unix as i64;
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let h = sod / 3600;
+    let min = (sod % 3600) / 60;
+
+    // Howard Hinnant's civil_from_days: convert days to (y, m, d).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}")
 }
 
 /// Pad a string to a target display width using spaces.

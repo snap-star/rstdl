@@ -179,10 +179,12 @@ async fn add_torrent(
     }
 }
 
-async fn stop_seeding(State(mgr): State<Arc<Manager>>) -> Json<Value> {
+async fn stop_seeding(
+    State(mgr): State<Arc<Manager>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     match mgr.stop_seeding().await {
-        Ok(count) => Json(json!({ "ok": true, "paused": count })),
-        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        Ok(count) => Ok(Json(json!({ "ok": true, "paused": count }))),
+        Err(e) => Err(bad(&e.to_string())),
     }
 }
 
@@ -193,9 +195,31 @@ fn bad(msg: &str) -> (StatusCode, Json<Value>) {
     )
 }
 
-/// Middleware that rejects cross-origin requests. Only same-origin (no Origin
-/// header) and `chrome-extension://` origins are allowed. This prevents
-/// arbitrary web pages from using the local API to trigger downloads.
+/// Hosts a DNS-rebinding request can legitimately carry. Everything else is
+/// rejected below even when the Origin check passes (same-origin pages from
+/// `http://evil.com:4578` resolving to 127.0.0.1 send no `Origin` header).
+const ALLOWED_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+
+/// Whether the request's `Host` header names a loopback host. Requests without
+/// a `Host` header are allowed (non-HTTP/1.1 clients; browsers always send one,
+/// so a missing header can't come from a rebinding page).
+fn host_is_allowed(req: &axum::http::Request<axum::body::Body>) -> bool {
+    let Some(host) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return true;
+    };
+    // Strip a trailing `:port` (handles `[::1]:4578` correctly).
+    let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+    ALLOWED_HOSTS.contains(&host)
+}
+
+/// Middleware that rejects cross-origin and non-loopback requests. Only
+/// same-origin loopback (localhost/127.0.0.1) and `chrome-extension://`
+/// origins are allowed. This prevents arbitrary web pages from using the
+/// local API to trigger downloads.
 async fn reject_cross_origin(
     req: axum::http::Request<axum::body::Body>,
     next: Next,
@@ -206,6 +230,9 @@ async fn reject_cross_origin(
         .and_then(|v| v.to_str().ok())
         && !origin.starts_with("chrome-extension://")
     {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !host_is_allowed(&req) {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(req).await)
@@ -397,12 +424,47 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/status")
+                    .header("host", "localhost:4578")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn loopback_host_allowed() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .header("host", "127.0.0.1:4578")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn evil_host_rejected() {
+        let mgr = test_app().await;
+        // Same-origin (no Origin header) but a non-loopback Host: a
+        // DNS-rebinding page served from http://evil.com:4578.
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .header("host", "evil.com:4578")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

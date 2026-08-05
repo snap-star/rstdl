@@ -69,6 +69,7 @@ rstdl serve
 
 ```
 rstdl                       interactive TUI dashboard (default)
+rstdl tui [-p PORT] [-o DIR]      interactive TUI dashboard (explicit)
 rstdl serve [-p PORT] [-o DIR]     headless daemon with the browser-trigger API
 rstdl add <url> [-p PORT]          add a URL/magnet/.torrent to a running rstdl
 rstdl list [-p PORT]               list items from a running rstdl
@@ -82,6 +83,7 @@ rstdl config                       print config & state paths
 | --- | ------ |
 | `a` | add a URL / magnet / `.torrent` (paste into the input bar) |
 | `p` / `Enter` | pause / resume the selected item |
+| `s` | stop seeding all completed torrents |
 | `d` | delete the selected item (and its files) |
 | `u` | toggle size/speed units (`KiB/s` ⇄ `KB/s`) — saved to the config |
 | `t` | cycle theme preset (`dark` → `solarized` → `light`) — saved to the config |
@@ -125,7 +127,8 @@ curl -X POST http://127.0.0.1:4578/torrent \
 ```
 
 API endpoints: `POST /download`, `POST /torrent` (JSON `{url}` or raw `.torrent` bytes),
-`GET /status`, `GET /items`, `GET /events?since=N` (notification history).
+`POST /stop-seeding` (pause all seeding torrents), `GET /status`, `GET /items`,
+`GET /events?since=N` (notification history).
 
 ---
 

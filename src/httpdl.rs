@@ -102,6 +102,8 @@ pub struct HttpItem {
     filename_explicit: bool,
     cancel: Mutex<Option<CancellationToken>>,
     removing: AtomicUsize,
+    delete_files: AtomicUsize,
+    created_unix: u64,
 }
 
 impl HttpItem {
@@ -128,6 +130,10 @@ impl HttpItem {
 
     pub fn is_removing(&self) -> bool {
         self.removing.load(Ordering::SeqCst) == 1
+    }
+
+    pub fn created_unix(&self) -> u64 {
+        self.created_unix
     }
 
     pub fn progress(&self) -> (u64, Option<u64>) {
@@ -274,6 +280,8 @@ impl HttpEngine {
             filename_explicit,
             cancel: Mutex::new(None),
             removing: AtomicUsize::new(0),
+            delete_files: AtomicUsize::new(0),
+            created_unix: created,
         });
         self.items.write().unwrap().insert(id, item.clone());
         info!(id, url, "queued HTTP download");
@@ -301,6 +309,8 @@ impl HttpEngine {
             filename_explicit: true,
             cancel: Mutex::new(None),
             removing: AtomicUsize::new(0),
+            delete_files: AtomicUsize::new(0),
+            created_unix: meta.created_unix,
         });
         self.items.write().unwrap().insert(id, item.clone());
         Some(item)
@@ -329,13 +339,22 @@ impl HttpEngine {
             let Ok(meta) = serde_json::from_str::<DlMeta>(&raw) else {
                 continue;
             };
-            // Count what is already on disk.
+            // Count what is already on disk, skipping stale parts from a
+            // previous layout (index >= persisted connections), matching the
+            // filter merge() applies so a recovered progress total stays in
+            // sync with what will actually be merged.
             let mut downloaded = 0u64;
             if let Ok(mut rd) = fs::read_dir(&dir).await {
                 while let Ok(Some(p)) = rd.next_entry().await {
-                    if p.file_name().to_string_lossy().starts_with("part.")
-                        && let Ok(m) = p.metadata().await
-                    {
+                    let name = p.file_name().to_string_lossy().into_owned();
+                    let is_valid_part = if let Some(idx) = name.strip_prefix("part.") {
+                        idx.parse::<usize>()
+                            .map(|n| n < meta.connections)
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if is_valid_part && let Ok(m) = p.metadata().await {
                         downloaded += m.len();
                     }
                 }
@@ -402,11 +421,15 @@ impl HttpEngine {
     }
 
     /// Remove a download. `delete_files` also removes the finished file.
-    /// Returns `true` if the item existed and was removed synchronously.
+    /// Returns `true` if the item existed, regardless of whether the staging
+    /// dir is cleaned up synchronously here or asynchronously by the driver
+    /// task once it notices the `removing` flag.
     pub async fn remove(&self, id: usize, delete_files: bool) -> bool {
         let Some(item) = self.get(id) else {
             return false;
         };
+        item.delete_files
+            .store(delete_files as usize, Ordering::SeqCst);
         item.removing.store(1, Ordering::SeqCst);
         if let Some(t) = item.cancel.lock().unwrap().take() {
             t.cancel();
@@ -416,13 +439,9 @@ impl HttpEngine {
         let st = item.status();
         if st.finished() || matches!(st, DlStatus::Paused | DlStatus::Queued) {
             self.cleanup(&item).await;
-            if delete_files {
-                let _ = fs::remove_file(item.out_dir.join(item.filename())).await;
-            }
-            return true;
         }
-        // Driver task will clean up — report as found but not yet removed.
-        false
+        // The item was found and is being removed either way.
+        true
     }
 
     /// Cancel everything (used on shutdown).
@@ -436,6 +455,10 @@ impl HttpEngine {
 
     async fn cleanup(&self, item: &Arc<HttpItem>) {
         let _ = fs::remove_dir_all(&item.staging).await;
+        // Honour `delete_files` even when this runs on the driver's async path.
+        if item.delete_files.load(Ordering::SeqCst) == 1 {
+            let _ = fs::remove_file(item.out_dir.join(item.filename())).await;
+        }
         self.items.write().unwrap().remove(&item.id);
         item.set_status(DlStatus::Cancelled);
     }
@@ -509,18 +532,47 @@ impl HttpEngine {
 
         item.set_status(DlStatus::Downloading);
 
-        let outcome = match probe {
-            Probe {
-                total: Some(total),
-                ranges: true,
-                ..
-            } if total >= self.cfg.min_segment_size && self.cfg.connections > 1 => {
-                let n = (self.cfg.connections as u64)
+        // A download's segment layout is fixed once parts exist on disk: the
+        // persisted `meta.connections` must be reused on resume, otherwise
+        // changing `cfg.connections` between runs desyncs the part files from
+        // merge()'s size validation (see merge). For a fresh item (no parts
+        // yet, e.g. `add()` just queued it and pre-wrote `connections` from
+        // config) we derive the count from the current config instead.
+        let resuming = self.staging_has_parts(&item).await;
+        let persisted_n = if resuming {
+            self.read_connections(&item).await
+        } else {
+            None
+        };
+        let total = probe.total;
+        let ranges = probe.ranges;
+
+        let outcome = if let Some(total) = total {
+            let wants_multi =
+                ranges && total >= self.cfg.min_segment_size && self.cfg.connections > 1;
+            let cfg_n = if wants_multi {
+                (self.cfg.connections as u64)
                     .min(total.div_ceil(self.cfg.min_segment_size))
-                    .max(1) as usize;
+                    .max(1) as usize
+            } else {
+                1
+            };
+            let n = persisted_n.unwrap_or(cfg_n);
+            if n > 1 {
+                // Segmented resume reuses the persisted segment count (or the
+                // fresh multi-connection count for a new download).
+                self.persist_connections(&item, n).await;
                 self.run_segmented(&item, total, n, &token).await
+            } else {
+                // Single-stream writes into part.0 only; record `1` so merge
+                // ignores any higher-index part files leftover from an older,
+                // different layout.
+                self.persist_connections(&item, 1).await;
+                self.run_single(&item, Some(total), &token).await
             }
-            Probe { total, .. } => self.run_single(&item, total, &token).await,
+        } else {
+            self.persist_connections(&item, 1).await;
+            self.run_single(&item, None, &token).await
         };
 
         if item.is_removing() {
@@ -1011,18 +1063,71 @@ impl HttpEngine {
             out_dir: item.out_dir.to_string_lossy().into_owned(),
             total_size: *item.total_size.read().unwrap(),
             connections: existing_connections.unwrap_or_else(|| self.cfg.connections.max(1)),
-            created_unix: existing_created.unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-            }),
+            created_unix: existing_created.unwrap_or(item.created_unix()),
             referer: item.referer.clone(),
             cookie: item.cookie.clone(),
             user_agent: item.user_agent.clone(),
         };
         if let Ok(raw) = serde_json::to_vec_pretty(&meta) {
             let _ = fs::write(item.staging.join("meta.json"), raw).await;
+        }
+    }
+
+    // The helper methods below read and write `<staging>/meta.json` and the
+    // `part.N` files so the segment layout survives a resume. The layout is
+    // fixed once parts exist on disk (see the comment in `run`).
+
+    /// Whether any `part.*` file already exists in this item's staging dir.
+    /// A download with parts on disk must resume with its persisted layout.
+    async fn staging_has_parts(&self, item: &HttpItem) -> bool {
+        let Ok(mut rd) = fs::read_dir(&item.staging).await else {
+            return false;
+        };
+        loop {
+            let Ok(Some(entry)) = rd.next_entry().await else {
+                return false;
+            };
+            if entry.file_name().to_string_lossy().starts_with("part.") {
+                return true;
+            }
+        }
+    }
+
+    /// The segment count persisted to `meta.connections`, if `meta.json` is
+    /// present and parseable.
+    async fn read_connections(&self, item: &HttpItem) -> Option<usize> {
+        let raw = fs::read_to_string(item.staging.join("meta.json"))
+            .await
+            .ok()?;
+        serde_json::from_str::<DlMeta>(&raw)
+            .ok()
+            .map(|m| m.connections)
+    }
+
+    /// Persist the segment/connection count so a future resume reuses the
+    /// same layout. Preserves the created timestamp.
+    async fn persist_connections(&self, item: &HttpItem, n: usize) {
+        let meta_path = item.staging.join("meta.json");
+        let existing_created = if let Ok(raw) = fs::read_to_string(&meta_path).await {
+            serde_json::from_str::<DlMeta>(&raw)
+                .ok()
+                .map(|m| m.created_unix)
+        } else {
+            None
+        };
+        let meta = DlMeta {
+            url: item.url.clone(),
+            filename: item.filename(),
+            out_dir: item.out_dir.to_string_lossy().into_owned(),
+            total_size: *item.total_size.read().unwrap(),
+            connections: n,
+            created_unix: existing_created.unwrap_or(item.created_unix),
+            referer: item.referer.clone(),
+            cookie: item.cookie.clone(),
+            user_agent: item.user_agent.clone(),
+        };
+        if let Ok(raw) = serde_json::to_vec_pretty(&meta) {
+            let _ = fs::write(meta_path, raw).await;
         }
     }
 }

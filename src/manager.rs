@@ -37,6 +37,7 @@ pub struct UiItem {
     pub peers: Option<usize>,
     pub error: Option<String>,
     pub is_paused: bool,
+    pub created: Option<u64>,
 }
 
 /// A bounded, thread-safe log of recent events shown in the TUI.
@@ -218,6 +219,7 @@ impl Manager {
                 peers: None,
                 error: item.error(),
                 is_paused: status == DlStatus::Paused,
+                created: Some(item.created_unix()),
             });
         }
         for t in self.torrents.snapshot() {
@@ -245,6 +247,7 @@ impl Manager {
                 peers: Some(t.peers),
                 error: t.error,
                 is_paused: t.is_paused,
+                created: None,
             });
         }
         out.sort_by_key(|i| {
@@ -426,6 +429,7 @@ mod tests {
                 peers: None,
                 error: None,
                 is_paused: false,
+                created: None,
             },
             UiItem {
                 id: 1,
@@ -440,6 +444,7 @@ mod tests {
                 peers: None,
                 error: None,
                 is_paused: false,
+                created: None,
             },
             UiItem {
                 id: 3,
@@ -454,6 +459,7 @@ mod tests {
                 peers: Some(5),
                 error: None,
                 is_paused: false,
+                created: None,
             },
         ];
 

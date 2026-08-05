@@ -29,6 +29,14 @@ chrome.storage.sync.get({ port: DEFAULT_PORT }, (r) => {
   cachedPort = r.port || DEFAULT_PORT;
 });
 
+// Pick up a port change made elsewhere (e.g. a second popup) without waiting
+// for the service worker to restart.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "sync" && changes.port) {
+    cachedPort = changes.port.newValue || DEFAULT_PORT;
+  }
+});
+
 // ------------------------------------------------------------------ events
 
 // High-water mark of the last /events?since= we consumed. Persisted in
@@ -84,10 +92,12 @@ function showEvent(ev) {
 }
 
 // Use chrome.alarms for periodic polling — the supported mechanism in MV3
-// service workers. `setInterval` dies when the worker is suspended.
+// service workers. `setInterval` dies when the worker is suspended. Note that
+// Chrome clamps the period to its ~30 s minimum, so event latency is bounded
+// by that rather than the value below.
 function startEventPolling() {
   pollEvents();
-  chrome.alarms.create("rstdl-poll", { periodInMinutes: 3 / 60 }); // ~3 seconds
+  chrome.alarms.create("rstdl-poll", { periodInMinutes: 0.5 });
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {

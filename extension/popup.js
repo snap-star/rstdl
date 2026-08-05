@@ -47,12 +47,20 @@ chrome.runtime.sendMessage({ type: "settings" }, (res) => {
 });
 
 function save() {
+  // Only accept a numeric port in range; otherwise fall back and restore the
+  // field so an invalid value never produces a bogus API URL.
+  const rawPort = portEl.value.trim();
+  const port =
+    /^\d{1,5}$/.test(rawPort) && Number(rawPort) >= 1 && Number(rawPort) <= 65535
+      ? rawPort
+      : DEFAULT_PORT;
+  portEl.value = port;
   const settings = {
     enabled: enabledEl.checked,
     mode: document.querySelector('input[name="mode"]:checked').value,
     extensions: extensionsEl.value,
     browserNotify: browserNotifyEl.checked,
-    port: portEl.value.trim() || DEFAULT_PORT,
+    port,
   };
   cachedPort = settings.port;
   chrome.runtime.sendMessage({ type: "saveSettings", settings });

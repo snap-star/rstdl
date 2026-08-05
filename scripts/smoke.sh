@@ -40,7 +40,7 @@ echo "== add download =="
 "$RSTDL" add "http://127.0.0.1:$WWW_PORT/bigfile.bin" -p "$PORT"
 sleep 4
 echo "== staging mid-download (expect part.0..part.N) =="
-ls "$TEST/dl/.rstdl"/*/ 2>/dev/null | head -14
+ls "$TEST/dl/.rstdl"/*/ 2>/dev/null | head -14 || true
 
 echo "== simulate crash: kill serve =="
 pkill -f 'rstdl serve'
@@ -50,9 +50,9 @@ echo "== restart serve (should recover + resume) =="
 RUST_LOG=off nohup "$RSTDL" serve -p "$PORT" -o "$TEST/dl" >"$TEST/serve2.log" 2>&1 &
 sleep 3
 echo "-- items after recovery:"
-curl -sf "http://127.0.0.1:$PORT/items" | head -c 700; echo
+curl -sf "http://127.0.0.1:$PORT/items" | head -c 700; echo || true
 echo "-- staging after recovery:"
-ls "$TEST/dl/.rstdl"/*/ 2>/dev/null | head -14
+ls "$TEST/dl/.rstdl"/*/ 2>/dev/null | head -14 || true
 
 status_of_bigfile() {
     curl -sf "http://127.0.0.1:$PORT/items" | python3 -c "import sys,json; d=json.load(sys.stdin); print(next((i['status'] for i in d if i['name']=='bigfile.bin'), 'missing'))"
