@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::Frame;
 use ratatui::backend::Backend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
-use ratatui::Frame;
 
 use crate::config::Config;
 use crate::manager::{ItemKind, Manager, UiItem};
@@ -34,7 +34,9 @@ pub struct Tui {
     /// Notifications waiting to be shown.
     toast_queue: VecDeque<Notification>,
     items: Vec<UiItem>,
-    selected: usize,
+    /// Track selection by item identity (kind + engine ID) so the highlight
+    /// doesn't jump when the list reorders on refresh.
+    selected_key: Option<(ItemKind, usize)>,
     input_mode: bool,
     input_buf: String,
     events: Vec<String>,
@@ -59,7 +61,7 @@ pub async fn run(mgr: Arc<Manager>) -> Result<()> {
         toast: None,
         toast_queue: VecDeque::new(),
         items: Vec::new(),
-        selected: 0,
+        selected_key: None,
         input_mode: false,
         input_buf: String::new(),
         events: Vec::new(),
@@ -79,9 +81,10 @@ impl Tui {
 
             if event::poll(Duration::from_millis(200))?
                 && let Event::Key(key) = event::read()?
-                    && key.kind == KeyEventKind::Press {
-                        self.on_key(key);
-                    }
+                && key.kind == KeyEventKind::Press
+            {
+                self.on_key(key);
+            }
             if self.quit {
                 break;
             }
@@ -93,11 +96,20 @@ impl Tui {
         self.items = self.mgr.snapshot();
         self.events = self.mgr.events.recent(4);
         self.refresh_toast();
-        if !self.items.is_empty() && self.selected >= self.items.len() {
-            self.selected = self.items.len() - 1;
+        // Resolve the tracked selection key to a current index.
+        if let Some((kind, id)) = self.selected_key {
+            if let Some(idx) = self.items.iter().position(|i| i.kind == kind && i.id == id) {
+                // Keep the resolved index — nothing to do, it's already correct.
+                let _ = idx;
+            } else {
+                // Selected item no longer exists; fall back to the last position.
+                self.selected_key = None;
+            }
         }
-        if self.items.is_empty() {
-            self.selected = 0;
+        // If nothing selected but items exist, select the first one.
+        if self.selected_key.is_none() && !self.items.is_empty() {
+            let first = &self.items[0];
+            self.selected_key = Some((first.kind, first.id));
         }
     }
 
@@ -108,9 +120,7 @@ impl Tui {
         }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.quit = true
-            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
             KeyCode::Esc => self.quit = true,
             KeyCode::Char('a') => {
                 self.input_mode = true;
@@ -124,8 +134,16 @@ impl Tui {
             KeyCode::Char('r') => self.reload_theme(),
             KeyCode::Char('j') | KeyCode::Down => self.move_sel(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_sel(-1),
-            KeyCode::Char('g') => self.selected = 0,
-            KeyCode::Char('G') => self.selected = self.items.len().saturating_sub(1),
+            KeyCode::Char('g') => {
+                if let Some(first) = self.items.first() {
+                    self.selected_key = Some((first.kind, first.id));
+                }
+            }
+            KeyCode::Char('G') => {
+                if let Some(last) = self.items.last() {
+                    self.selected_key = Some((last.kind, last.id));
+                }
+            }
             _ => {}
         }
     }
@@ -140,6 +158,9 @@ impl Tui {
                 self.input_mode = false;
             }
             KeyCode::Esc => self.input_mode = false,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.input_mode = false;
+            }
             KeyCode::Backspace => {
                 self.input_buf.pop();
             }
@@ -186,11 +207,14 @@ impl Tui {
         match Config::set_units(next.as_str()) {
             Ok(()) => {
                 self.units = next;
-                self.log_event(format!("Units: {next} ({})", if next == Units::Binary {
-                    "KiB/s"
-                } else {
-                    "KB/s"
-                }));
+                self.log_event(format!(
+                    "Units: {next} ({})",
+                    if next == Units::Binary {
+                        "KiB/s"
+                    } else {
+                        "KB/s"
+                    }
+                ));
             }
             Err(e) => self.log_event(format!("Units switch failed: {e}")),
         }
@@ -221,15 +245,24 @@ impl Tui {
         }
     }
 
-    fn move_sel(&mut self, delta: isize) {        if self.items.is_empty() {
+    fn move_sel(&mut self, delta: isize) {
+        if self.items.is_empty() {
             return;
         }
+        let cur = self.selected_index().unwrap_or(0);
         let len = self.items.len() as isize;
-        self.selected = ((self.selected as isize + delta).max(0).min(len - 1)) as usize;
+        let next = ((cur as isize + delta).max(0).min(len - 1)) as usize;
+        let item = &self.items[next];
+        self.selected_key = Some((item.kind, item.id));
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let (kind, id) = self.selected_key?;
+        self.items.iter().position(|i| i.kind == kind && i.id == id)
     }
 
     fn selected(&self) -> Option<&UiItem> {
-        self.items.get(self.selected)
+        self.items.get(self.selected_index()?)
     }
 
     fn toggle_selected(&self) {
@@ -243,7 +276,8 @@ impl Tui {
 
     fn stop_seeding_selected(&self) {
         if let Some(item) = self.selected().cloned()
-            && item.kind == ItemKind::Torrent && item.status == "Seeding"
+            && item.kind == ItemKind::Torrent
+            && item.status == "Seeding"
         {
             let mgr = self.mgr.clone();
             let events = self.mgr.events.clone();
@@ -261,9 +295,9 @@ impl Tui {
             tokio::spawn(async move {
                 mgr.remove(&item).await;
             });
-            if self.selected >= self.items.len().saturating_sub(1) && self.selected > 0 {
-                self.selected -= 1;
-            }
+            // After removal, the list will shrink on next refresh. Clear
+            // the key so refresh() picks a new default selection.
+            self.selected_key = None;
         }
     }
 
@@ -309,10 +343,16 @@ impl Tui {
                 Style::default().fg(self.theme.dim),
             ),
             Span::raw("   "),
-            Span::styled(self.mgr.server_url(), Style::default().fg(self.theme.server)),
+            Span::styled(
+                self.mgr.server_url(),
+                Style::default().fg(self.theme.server),
+            ),
             Span::raw("  browser-trigger API (extension / `rstdl add`)"),
             Span::styled(
-                format!("{:>24}", format!("{} items · {} active", self.items.len(), active)),
+                format!(
+                    "{:>24}",
+                    format!("{} items · {} active", self.items.len(), active)
+                ),
                 Style::default().fg(self.theme.dim),
             ),
         ]);
@@ -354,7 +394,7 @@ impl Tui {
             .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
             .highlight_symbol("▸ ");
         let mut state = ListState::default();
-        state.select(Some(self.selected));
+        state.select(self.selected_index());
         frame.render_stateful_widget(list, area, &mut state);
     }
 
@@ -371,7 +411,7 @@ impl Tui {
                 format!("{kind_icon} "),
                 Style::default().fg(kind_color).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("{name:<36}"), Style::default().fg(self.theme.name)),
+            Span::styled(pad_display(&name, 36), Style::default().fg(self.theme.name)),
             Span::styled(
                 bar,
                 Style::default().fg(if pct >= 100.0 {
@@ -380,7 +420,10 @@ impl Tui {
                     self.theme.progress
                 }),
             ),
-            Span::styled(format!(" {pct:>5.1}%"), Style::default().fg(self.theme.percent)),
+            Span::styled(
+                format!(" {pct:>5.1}%"),
+                Style::default().fg(self.theme.percent),
+            ),
         ];
 
         let size = match (item.downloaded, item.total) {
@@ -422,12 +465,13 @@ impl Tui {
             status_style(item, &self.theme),
         ));
         if let Some(err) = &item.error
-            && !err.is_empty() {
-                spans.push(Span::styled(
-                    format!("  ⚠ {err}"),
-                    Style::default().fg(self.theme.error),
-                ));
-            }
+            && !err.is_empty()
+        {
+            spans.push(Span::styled(
+                format!("  ⚠ {err}"),
+                Style::default().fg(self.theme.error),
+            ));
+        }
         Line::from(spans)
     }
 
@@ -454,10 +498,11 @@ impl Tui {
     /// each toast stays visible for ~4 seconds.
     fn refresh_toast(&mut self) {
         for n in self.mgr.notifier.drain() {
-            if self.toast_queue.is_empty() && self.toast.is_none() && self.mgr.cfg.notifications.bell {
-                // Ring the terminal bell when a fresh toast appears. `Stdout` is
-                // line-buffered, so a bare BEL byte must be flushed explicitly
-                // or it may sit buffered and never reach the terminal.
+            if self.mgr.cfg.notifications.bell {
+                // Ring the terminal bell for each new notification. `Stdout`
+                // is line-buffered, so a bare BEL byte must be flushed
+                // explicitly or it may sit buffered and never reach the
+                // terminal.
                 use std::io::Write;
                 let mut out = std::io::stdout();
                 let _ = out.write_all(b"\x07").and_then(|_| out.flush());
@@ -514,11 +559,16 @@ impl Tui {
         // Line 1: keybindings (or the URL input bar in add mode).
         // Line 2: current mode indicators.
         let status = Line::from(Span::styled(
-            format!(" theme:{}    units:{} ({})", self.preset, self.units, if self.units == Units::Binary {
-                "KiB/s"
-            } else {
-                "KB/s"
-            }),
+            format!(
+                " theme:{}    units:{} ({})",
+                self.preset,
+                self.units,
+                if self.units == Units::Binary {
+                    "KiB/s"
+                } else {
+                    "KB/s"
+                }
+            ),
             Style::default().fg(self.theme.dim),
         ));
         let keys = Line::from(
@@ -535,11 +585,14 @@ impl Tui {
         let lines = if self.input_mode {
             vec![input, status]
         } else {
-            vec![keys.style(
-                Style::default()
-                    .fg(self.theme.footer_fg)
-                    .bg(self.theme.footer_bg),
-            ), status]
+            vec![
+                keys.style(
+                    Style::default()
+                        .fg(self.theme.footer_fg)
+                        .bg(self.theme.footer_bg),
+                ),
+                status,
+            ]
         };
         frame.render_widget(Paragraph::new(lines), area);
     }
@@ -553,15 +606,45 @@ fn progress_bar(progress: f32, width: usize) -> (String, f64) {
 }
 
 fn truncate_mid(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    use unicode_width::UnicodeWidthStr;
+    if s.width() <= max {
         return s.to_string();
     }
     let half = (max.saturating_sub(3)) / 2;
-    let mut out: String = s.chars().take(half).collect();
-    out.push('…');
-    let rest: String = s.chars().skip(s.chars().count() - half).collect();
-    out.push_str(&rest);
-    out
+    // Take chars by display width, not char count.
+    let mut taken = 0usize;
+    let mut start = String::new();
+    for ch in s.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+        if taken + w > half {
+            break;
+        }
+        start.push(ch);
+        taken += w;
+    }
+    let mut end = String::new();
+    let mut taken_end = 0usize;
+    for ch in s.chars().rev() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+        if taken_end + w > half {
+            break;
+        }
+        end.push(ch);
+        taken_end += w;
+    }
+    let end: String = end.chars().rev().collect();
+    format!("{start}…{end}")
+}
+
+/// Pad a string to a target display width using spaces.
+fn pad_display(s: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let cur = s.width();
+    if cur >= width {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(width - cur))
+    }
 }
 
 fn eta_secs(item: &UiItem) -> Option<u64> {
@@ -581,9 +664,9 @@ fn status_style(item: &UiItem, theme: &Theme) -> Style {
         "Completed" | "Seeding" => Style::default().fg(theme.status_done),
         "Paused" => Style::default().fg(theme.status_paused),
         "Failed" | "Error" => Style::default().fg(theme.status_error),
-        "Downloading" | "Merging" | "Initializing" => {
-            Style::default().fg(theme.status_active).add_modifier(Modifier::BOLD)
-        }
+        "Downloading" | "Merging" | "Initializing" => Style::default()
+            .fg(theme.status_active)
+            .add_modifier(Modifier::BOLD),
         _ => Style::default().fg(theme.status_idle),
     }
 }

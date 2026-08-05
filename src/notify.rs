@@ -120,7 +120,8 @@ impl Notifier {
             hist.push_back((seq, n.clone()));
         }
         // Always echo into the shared log so headless (`serve`) users see it too.
-        self.events.push(format!("🔔 {}: {}", n.kind.label(), n.body));
+        self.events
+            .push(format!("🔔 {}: {}", n.kind.label(), n.body));
 
         if self.tui_banner {
             let mut q = self.queue.lock().unwrap();

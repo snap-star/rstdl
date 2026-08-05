@@ -4,7 +4,7 @@
 // via its local HTTP API (http://127.0.0.1:4578). If rstdl is not running,
 // the download falls through to the normal browser download.
 
-const RSTDL_HOST = "http://127.0.0.1:4578";
+const DEFAULT_PORT = "4578";
 
 const DEFAULTS = {
   enabled: true,
@@ -16,7 +16,18 @@ const DEFAULTS = {
   // surface download events (Completed / Failed / Corrupt) as browser
   // notifications while rstdl is running
   browserNotify: true,
+  port: DEFAULT_PORT,
 };
+
+function getHost(port) {
+  return "http://127.0.0.1:" + (port || DEFAULT_PORT);
+}
+
+// Cached port — updated from chrome.storage on init and whenever settings change.
+let cachedPort = DEFAULT_PORT;
+chrome.storage.sync.get({ port: DEFAULT_PORT }, (r) => {
+  cachedPort = r.port || DEFAULT_PORT;
+});
 
 // ------------------------------------------------------------------ events
 
@@ -30,7 +41,7 @@ chrome.storage.local.get({ lastSeq: null }, (r) => {
 async function pollEvents() {
   try {
     const since = lastSeq == null ? 0 : lastSeq;
-    const resp = await fetch(RSTDL_HOST + "/events?since=" + since, {
+    const resp = await fetch(getHost(cachedPort) + "/events?since=" + since, {
       method: "GET",
     });
     if (!resp.ok) return;
@@ -72,13 +83,18 @@ function showEvent(ev) {
   });
 }
 
-// Each completed poll resets Chrome's ~30s service-worker idle timer, so a
-// 3s interval keeps the worker (and thus event polling) alive while rstdl
-// responds. Failures just fall through to the next tick.
+// Use chrome.alarms for periodic polling — the supported mechanism in MV3
+// service workers. `setInterval` dies when the worker is suspended.
 function startEventPolling() {
   pollEvents();
-  setInterval(pollEvents, 3000);
+  chrome.alarms.create("rstdl-poll", { periodInMinutes: 3 / 60 }); // ~3 seconds
 }
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === "rstdl-poll") {
+    pollEvents();
+  }
+});
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.sync.get(DEFAULTS, (s) => chrome.storage.sync.set(s));
@@ -91,12 +107,6 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 // ------------------------------------------------------------------ setup
-
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.sync.get(DEFAULTS, (s) => chrome.storage.sync.set(s));
-  createMenus();
-});
-chrome.runtime.onStartup.addListener(createMenus);
 
 function createMenus() {
   chrome.contextMenus.removeAll(() => {
@@ -147,11 +157,15 @@ chrome.downloads.onCreated.addListener((item) => {
     }
     if (isTorrent(url)) {
       // Magnets and .torrent links always go to the torrent engine.
-      if (send(url, item.referrer, null)) cancel(item.id);
+      send(url, item.referrer, null).then((ok) => {
+        if (ok) cancel(item.id);
+      });
       return;
     }
     if (!shouldIntercept(url, s)) return;
-    if (send(url, item.referrer, item.filename)) cancel(item.id);
+    send(url, item.referrer, item.filename).then((ok) => {
+      if (ok) cancel(item.id);
+    });
   });
 });
 
@@ -196,7 +210,7 @@ async function send(url, referer, filename) {
     const payload = torrent
       ? { url }
       : { url, filename: filename || null, referer: referer || null };
-    const resp = await fetch(RSTDL_HOST + endpoint, {
+    const resp = await fetch(getHost(cachedPort) + endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -213,7 +227,7 @@ async function send(url, referer, filename) {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.type === "status") {
-    fetch(RSTDL_HOST + "/status", { method: "GET" })
+    fetch(getHost(cachedPort) + "/status", { method: "GET" })
       .then((r) => (r.ok ? r.json() : Promise.reject(r.status)))
       .then((j) => sendResponse({ ok: true, status: j }))
       .catch(() => sendResponse({ ok: false }));
@@ -224,7 +238,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg && msg.type === "saveSettings") {
-    chrome.storage.sync.set(msg.settings, () => sendResponse({ ok: true }));
+    chrome.storage.sync.set(msg.settings, () => {
+      if (msg.settings.port) cachedPort = msg.settings.port;
+      sendResponse({ ok: true });
+    });
     return true;
   }
   return undefined;

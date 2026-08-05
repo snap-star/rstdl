@@ -175,6 +175,12 @@ pub fn parse_content_disposition(value: &str) -> Option<String> {
     None
 }
 
+/// Returns `true` if the URL points to a `.torrent` file (by path extension,
+/// ignoring query parameters).
+pub fn is_torrent_url(url: &str) -> bool {
+    url.split('?').next().unwrap_or(url).ends_with(".torrent")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,7 +202,10 @@ mod tests {
         assert_eq!(human_bytes(512, Units::Binary), "512 B");
         assert_eq!(human_bytes(1024, Units::Binary), "1.0 KiB");
         assert_eq!(human_bytes(5 * 1024 * 1024, Units::Binary), "5.0 MiB");
-        assert_eq!(human_bytes(3 * 1024 * 1024 * 1024, Units::Binary), "3.0 GiB");
+        assert_eq!(
+            human_bytes(3 * 1024 * 1024 * 1024, Units::Binary),
+            "3.0 GiB"
+        );
     }
 
     #[test]
@@ -211,7 +220,13 @@ mod tests {
     #[test]
     fn human_speed_units() {
         assert_eq!(human_speed(0.0, Units::Binary), "0 B/s");
-        assert_eq!(human_speed(4.5 * 1024.0 * 1024.0, Units::Binary), "4.5 MiB/s");
-        assert_eq!(human_speed(4.5 * 1000.0 * 1000.0, Units::Decimal), "4.5 MB/s");
+        assert_eq!(
+            human_speed(4.5 * 1024.0 * 1024.0, Units::Binary),
+            "4.5 MiB/s"
+        );
+        assert_eq!(
+            human_speed(4.5 * 1000.0 * 1000.0, Units::Decimal),
+            "4.5 MB/s"
+        );
     }
 }

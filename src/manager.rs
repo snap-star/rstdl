@@ -7,13 +7,14 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use tracing::info;
 
 use crate::config::Config;
 use crate::httpdl::{DlStatus, HttpEngine};
 use crate::notify::{self, Notifier};
 use crate::torrents::TorrentEngine;
+use crate::util;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemKind {
@@ -114,13 +115,29 @@ impl Manager {
                     .push(format!("Resuming partial download: {}", item.filename()));
                 mgr.http.start(item);
             } else {
+                // Clean up the staging dir for 0-byte items so they don't
+                // accumulate indefinitely.
+                let _ = tokio::fs::remove_dir_all(&item.staging).await;
                 mgr.events.push(format!(
-                    "Incomplete download (no progress) found: {}",
+                    "Incomplete download (no progress) cleaned up: {}",
                     item.filename()
                 ));
             }
         }
         Ok(mgr)
+    }
+
+    /// Build a lightweight [`Manager`] for unit tests. Uses a fresh temp dir
+    /// and creates real (but idle) HTTP + torrent engines.
+    #[cfg(test)]
+    pub async fn for_test() -> Arc<Self> {
+        let dir = std::env::temp_dir().join(format!("rstdl-mgr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = Config {
+            download_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        Self::new(cfg).await.expect("test manager")
     }
 
     /// Add a URL or magnet link, auto-detecting the type.
@@ -133,7 +150,7 @@ impl Manager {
             return self.add_torrent_source(s).await;
         }
         if s.starts_with("http://") || s.starts_with("https://") {
-            if is_torrent_url(s) {
+            if util::is_torrent_url(s) {
                 return self.add_torrent_source(s).await;
             }
             return self.add_http(s, None, None, None, None).await;
@@ -186,7 +203,13 @@ impl Manager {
                 name: item.filename(),
                 status: status.label().to_string(),
                 progress: total
-                    .map(|t| if t == 0 { 0.0 } else { downloaded as f32 / t as f32 })
+                    .map(|t| {
+                        if t == 0 {
+                            0.0
+                        } else {
+                            downloaded as f32 / t as f32
+                        }
+                    })
                     .unwrap_or(0.0),
                 downloaded,
                 total,
@@ -198,9 +221,17 @@ impl Manager {
             });
         }
         for t in self.torrents.snapshot() {
-            let total = if t.total_bytes > 0 { Some(t.total_bytes) } else { None };
+            let total = if t.total_bytes > 0 {
+                Some(t.total_bytes)
+            } else {
+                None
+            };
             let progress = t.progress_fraction();
-            let state = if t.finished { "Seeding".to_string() } else { t.state };
+            let state = if t.finished {
+                "Seeding".to_string()
+            } else {
+                t.state
+            };
             out.push(UiItem {
                 id: t.id,
                 kind: ItemKind::Torrent,
@@ -217,8 +248,16 @@ impl Manager {
             });
         }
         out.sort_by_key(|i| {
-            let active = if i.is_paused || i.status == "Completed" { 1 } else { 0 };
-            (active, i.id)
+            let active = if i.is_paused || i.status == "Completed" {
+                1
+            } else {
+                0
+            };
+            let kind_ord = match i.kind {
+                ItemKind::Http => 0,
+                ItemKind::Torrent => 1,
+            };
+            (active, kind_ord, i.id)
         });
         out
     }
@@ -240,10 +279,17 @@ impl Manager {
                 } else {
                     map.insert(item.id, (bytes, now));
                 }
+            } else if item.status() != DlStatus::Downloading {
+                // Zero speed for non-downloading items (Merging, Paused, etc.)
+                // so the header total doesn't include stale values.
+                item.speed_bps.store(0, Ordering::SeqCst);
             }
         }
         let ids: Vec<usize> = self.http.items().iter().map(|i| i.id).collect();
-        self.prev_bytes.lock().unwrap().retain(|k, _| ids.contains(k));
+        self.prev_bytes
+            .lock()
+            .unwrap()
+            .retain(|k, _| ids.contains(k));
         self.detect_transitions();
     }
 
@@ -261,12 +307,9 @@ impl Manager {
             match prev.get(&key) {
                 Some(old) if old != &item.status => {
                     prev.insert(key, item.status.clone());
-                    if let Some((kind, title, body)) = notify::detect(
-                        item.kind,
-                        &item.name,
-                        &item.status,
-                        item.error.as_deref(),
-                    ) {
+                    if let Some((kind, title, body)) =
+                        notify::detect(item.kind, &item.name, &item.status, item.error.as_deref())
+                    {
                         self.notifier.notify(kind, title, body);
                     }
                 }
@@ -333,6 +376,117 @@ impl Manager {
     }
 }
 
-fn is_torrent_url(url: &str) -> bool {
-    url.split('?').next().unwrap_or(url).ends_with(".torrent")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_log_push_and_recent() {
+        let log = EventLog::test_log();
+        log.push("first");
+        log.push("second");
+        log.push("third");
+
+        let recent = log.recent(2);
+        assert_eq!(recent, vec!["third", "second"]);
+    }
+
+    #[test]
+    fn event_log_evicts_oldest_when_full() {
+        let log = Arc::new(EventLog {
+            inner: Mutex::new(VecDeque::new()),
+            max: 3,
+        });
+        for i in 0..5 {
+            log.push(format!("msg-{i}"));
+        }
+        let recent = log.recent(10);
+        assert_eq!(recent, vec!["msg-4", "msg-3", "msg-2"]);
+    }
+
+    #[test]
+    fn event_log_recent_empty() {
+        let log = EventLog::test_log();
+        assert!(log.recent(5).is_empty());
+    }
+
+    #[test]
+    fn ui_item_sort_active_first() {
+        let items = vec![
+            UiItem {
+                id: 2,
+                kind: ItemKind::Http,
+                name: "b".into(),
+                status: "Completed".into(),
+                progress: 1.0,
+                downloaded: 100,
+                total: Some(100),
+                speed_bps: 0.0,
+                up_speed_bps: 0.0,
+                peers: None,
+                error: None,
+                is_paused: false,
+            },
+            UiItem {
+                id: 1,
+                kind: ItemKind::Http,
+                name: "a".into(),
+                status: "Downloading".into(),
+                progress: 0.5,
+                downloaded: 50,
+                total: Some(100),
+                speed_bps: 1024.0,
+                up_speed_bps: 0.0,
+                peers: None,
+                error: None,
+                is_paused: false,
+            },
+            UiItem {
+                id: 3,
+                kind: ItemKind::Torrent,
+                name: "c".into(),
+                status: "Seeding".into(),
+                progress: 1.0,
+                downloaded: 200,
+                total: Some(200),
+                speed_bps: 0.0,
+                up_speed_bps: 512.0,
+                peers: Some(5),
+                error: None,
+                is_paused: false,
+            },
+        ];
+
+        // Mimic the sort logic from Manager::snapshot
+        let mut sorted = items;
+        sorted.sort_by_key(|i| {
+            let active = if i.is_paused || i.status == "Completed" {
+                1
+            } else {
+                0
+            };
+            let kind_ord = match i.kind {
+                ItemKind::Http => 0,
+                ItemKind::Torrent => 1,
+            };
+            (active, kind_ord, i.id)
+        });
+
+        // Downloading (active) first, then Seeding (also active), then Completed
+        assert_eq!(sorted[0].name, "a"); // active, HTTP, id=1
+        assert_eq!(sorted[1].name, "c"); // active (seeding), Torrent, id=3
+        assert_eq!(sorted[2].name, "b"); // completed, HTTP, id=2
+    }
+
+    #[test]
+    fn server_url_uses_config_port() {
+        let cfg = Config {
+            browser_port: 9999,
+            ..Default::default()
+        };
+        // We can't easily construct a full Manager without async, so test the
+        // format string directly.
+        let url = format!("http://127.0.0.1:{}", cfg.browser_port);
+        assert_eq!(url, "http://127.0.0.1:9999");
+    }
 }

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -130,22 +130,40 @@ impl Config {
                 Ok(cfg) => {
                     // Configs written before theming existed won't have a
                     // `[theme]` table; append one (just the preset) so the
-                    // option is visible and editable.
-                    if !raw.contains("[theme]")
+                    // option is visible and editable. Same for `[notifications]`.
+                    let mut updated = raw;
+                    let mut changed = false;
+                    if !updated.contains("[theme]")
                         && let Ok(theme_toml) = toml::to_string(&ThemeConfig::default())
                     {
-                        let mut updated = raw;
                         if !updated.ends_with('\n') {
                             updated.push('\n');
                         }
                         updated.push_str("[theme]\n");
                         updated.push_str(&theme_toml);
+                        changed = true;
+                    }
+                    if !updated.contains("[notifications]")
+                        && let Ok(notif_toml) = toml::to_string(&NotificationsConfig::default())
+                    {
+                        if !updated.ends_with('\n') {
+                            updated.push('\n');
+                        }
+                        updated.push_str("[notifications]\n");
+                        updated.push_str(&notif_toml);
+                        changed = true;
+                    }
+                    if changed {
                         let _ = std::fs::write(&path, updated);
                     }
                     cfg
                 }
                 Err(e) => {
                     tracing::warn!("could not parse {:?}: {e}; using defaults", path);
+                    eprintln!(
+                        "warning: could not parse {}: {e}; using defaults",
+                        path.display()
+                    );
                     Config::default()
                 }
             }
@@ -249,8 +267,7 @@ fn is_section_header(line: &str, section: &str) -> bool {
 /// including a trailing comment (`[theme] # palette`).
 fn is_table_header(line: &str) -> bool {
     let t = line.trim();
-    t.starts_with('[')
-        && t.split('#').next().unwrap_or("").trim_end().ends_with(']')
+    t.starts_with('[') && t.split('#').next().unwrap_or("").trim_end().ends_with(']')
 }
 
 /// True if a line sets the exact key `key` (so `presets_dir` is not mistaken
@@ -291,7 +308,10 @@ fn rewrite_key(raw: &str, section: Option<&str>, key: &str, value: &str) -> Stri
         // Top-level keys must precede any `[table]` header in TOML.
         None => (
             0,
-            lines.iter().position(|l| is_table_header(l)).unwrap_or(lines.len()),
+            lines
+                .iter()
+                .position(|l| is_table_header(l))
+                .unwrap_or(lines.len()),
         ),
     };
     let key_pos = lines[start..end]
@@ -300,7 +320,10 @@ fn rewrite_key(raw: &str, section: Option<&str>, key: &str, value: &str) -> Stri
         .map(|i| start + i);
     match key_pos {
         Some(pi) => {
-            let ws: String = lines[pi].chars().take_while(|c| c.is_whitespace()).collect();
+            let ws: String = lines[pi]
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .collect();
             lines[pi] = format!("{ws}{line}");
         }
         None => {
@@ -328,9 +351,10 @@ pub fn expand_tilde(p: &str) -> PathBuf {
         return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     }
     if let Some(rest) = p.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
     PathBuf::from(p)
 }
 

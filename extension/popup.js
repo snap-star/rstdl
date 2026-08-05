@@ -1,6 +1,6 @@
 // rstdl extension popup logic.
 
-const RSTDL_HOST = "http://127.0.0.1:4578";
+const DEFAULT_PORT = "4578";
 
 const statusEl = document.getElementById("status");
 const enabledEl = document.getElementById("enabled");
@@ -8,10 +8,17 @@ const urlEl = document.getElementById("url");
 const addBtn = document.getElementById("add");
 const extensionsEl = document.getElementById("extensions");
 const browserNotifyEl = document.getElementById("browserNotify");
+const portEl = document.getElementById("port");
+
+function getHost(port) {
+  return "http://127.0.0.1:" + (port || DEFAULT_PORT);
+}
+
+let cachedPort = DEFAULT_PORT;
 
 async function refreshStatus() {
   try {
-    const r = await fetch(RSTDL_HOST + "/status", { method: "GET" });
+    const r = await fetch(getHost(cachedPort) + "/status", { method: "GET" });
     if (!r.ok) throw new Error(r.status);
     const j = await r.json();
     statusEl.className = "on";
@@ -28,9 +35,14 @@ chrome.runtime.sendMessage({ type: "settings" }, (res) => {
   if (res && res.ok) {
     const s = res.settings;
     enabledEl.checked = s.enabled;
-    document.querySelector(`input[name="mode"][value="${s.mode}"]`).checked = true;
+    const modeInput = document.querySelector(`input[name="mode"][value="${s.mode}"]`);
+    if (modeInput) {
+      modeInput.checked = true;
+    }
     extensionsEl.value = s.extensions;
     browserNotifyEl.checked = s.browserNotify;
+    cachedPort = s.port || DEFAULT_PORT;
+    portEl.value = cachedPort;
   }
 });
 
@@ -40,7 +52,9 @@ function save() {
     mode: document.querySelector('input[name="mode"]:checked').value,
     extensions: extensionsEl.value,
     browserNotify: browserNotifyEl.checked,
+    port: portEl.value.trim() || DEFAULT_PORT,
   };
+  cachedPort = settings.port;
   chrome.runtime.sendMessage({ type: "saveSettings", settings });
 }
 
@@ -48,6 +62,7 @@ enabledEl.addEventListener("change", save);
 browserNotifyEl.addEventListener("change", save);
 document.querySelectorAll('input[name="mode"]').forEach((r) => r.addEventListener("change", save));
 extensionsEl.addEventListener("change", save);
+portEl.addEventListener("change", save);
 
 addBtn.addEventListener("click", async () => {
   const url = urlEl.value.trim();
@@ -55,8 +70,8 @@ addBtn.addEventListener("click", async () => {
   try {
     const torrent = url.startsWith("magnet:") || /\.torrent($|\?)/i.test(url);
     const endpoint = torrent ? "/torrent" : "/download";
-    const payload = torrent ? { url } : { url };
-    const r = await fetch(RSTDL_HOST + endpoint, {
+    const payload = { url };
+    const r = await fetch(getHost(cachedPort) + endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

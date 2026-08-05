@@ -72,6 +72,7 @@ rstdl                       interactive TUI dashboard (default)
 rstdl serve [-p PORT] [-o DIR]     headless daemon with the browser-trigger API
 rstdl add <url> [-p PORT]          add a URL/magnet/.torrent to a running rstdl
 rstdl list [-p PORT]               list items from a running rstdl
+rstdl stop-seeding [-p PORT]       stop seeding all completed torrents
 rstdl config                       print config & state paths
 ```
 
@@ -158,10 +159,10 @@ enabled      = true       # master switch
 tui_banner   = true       # toast strip at the top of the TUI
 desktop      = true       # real desktop notification (D-Bus / Notification Center)
 bell         = false      # ring the terminal bell on a new TUI toast
-command   = ""         # optional shell hook, e.g. "notify-send 'rstdl' '%t: %b'"
-completed = true       # notify on success
-failed    = true       # notify on failure
-corrupt   = true       # notify when a download is detected as corrupt
+command      = ""         # optional shell hook, e.g. "notify-send 'rstdl' '%t: %b'"
+completed    = true       # notify on success
+failed       = true       # notify on failure
+corrupt      = true       # notify when a download is detected as corrupt
 ```
 
 For the command hook, `%k` is replaced with the kind (`Completed` / `Failed` /

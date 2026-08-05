@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "rstdl – Download Manager",
-  "version": "0.1.0",
+  "version": "0.1.4",
   "description": "Send downloads to the rstdl download manager running on your machine (multi-connection HTTP with resume, torrents & magnets).",
   "permissions": ["downloads", "contextMenus", "storage", "notifications"],
   "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],

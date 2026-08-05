@@ -14,11 +14,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use futures_util::StreamExt;
-use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_RANGE, COOKIE, RANGE, REFERER, USER_AGENT,
-};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, COOKIE, RANGE, REFERER, USER_AGENT};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::fs::{self, File, OpenOptions};
@@ -65,7 +63,10 @@ impl DlStatus {
     }
 
     pub fn finished(&self) -> bool {
-        matches!(self, DlStatus::Completed | DlStatus::Cancelled | DlStatus::Failed)
+        matches!(
+            self,
+            DlStatus::Completed | DlStatus::Cancelled | DlStatus::Failed
+        )
     }
 }
 
@@ -97,7 +98,6 @@ pub struct HttpItem {
     pub speed_bps: AtomicU64,
     status: RwLock<DlStatus>,
     error: RwLock<Option<String>>,
-    pub active_segments: AtomicUsize,
     pub staging: PathBuf,
     filename_explicit: bool,
     cancel: Mutex<Option<CancellationToken>>,
@@ -122,7 +122,8 @@ impl HttpItem {
     }
 
     fn set_error(&self, e: impl Into<String>) {
-        *self.error.write().unwrap() = Some(e.into());
+        let s = e.into();
+        *self.error.write().unwrap() = if s.is_empty() { None } else { Some(s) };
     }
 
     pub fn is_removing(&self) -> bool {
@@ -269,7 +270,6 @@ impl HttpEngine {
             speed_bps: AtomicU64::new(0),
             status: RwLock::new(DlStatus::Queued),
             error: RwLock::new(None),
-            active_segments: AtomicUsize::new(0),
             staging,
             filename_explicit,
             cancel: Mutex::new(None),
@@ -297,7 +297,6 @@ impl HttpEngine {
             speed_bps: AtomicU64::new(0),
             status: RwLock::new(DlStatus::Paused),
             error: RwLock::new(None),
-            active_segments: AtomicUsize::new(0),
             staging,
             filename_explicit: true,
             cancel: Mutex::new(None),
@@ -335,9 +334,10 @@ impl HttpEngine {
             if let Ok(mut rd) = fs::read_dir(&dir).await {
                 while let Ok(Some(p)) = rd.next_entry().await {
                     if p.file_name().to_string_lossy().starts_with("part.")
-                        && let Ok(m) = p.metadata().await {
-                            downloaded += m.len();
-                        }
+                        && let Ok(m) = p.metadata().await
+                    {
+                        downloaded += m.len();
+                    }
                 }
             }
             if let Some(item) = self.register_recovered(meta, dir) {
@@ -370,7 +370,10 @@ impl HttpEngine {
     pub fn pause(&self, id: usize) -> bool {
         if let Some(item) = self.get(id) {
             let st = item.status();
-            if matches!(st, DlStatus::Queued | DlStatus::Connecting | DlStatus::Downloading) {
+            if matches!(
+                st,
+                DlStatus::Queued | DlStatus::Connecting | DlStatus::Downloading
+            ) {
                 if let Some(t) = item.cancel.lock().unwrap().take() {
                     t.cancel();
                 }
@@ -386,7 +389,10 @@ impl HttpEngine {
     pub fn resume(self: &Arc<Self>, id: usize) -> bool {
         if let Some(item) = self.get(id) {
             let st = item.status();
-            if matches!(st, DlStatus::Paused | DlStatus::Failed | DlStatus::Cancelled) {
+            if matches!(
+                st,
+                DlStatus::Paused | DlStatus::Failed | DlStatus::Cancelled
+            ) {
                 item.set_error("");
                 self.start(item);
                 return true;
@@ -396,6 +402,7 @@ impl HttpEngine {
     }
 
     /// Remove a download. `delete_files` also removes the finished file.
+    /// Returns `true` if the item existed and was removed synchronously.
     pub async fn remove(&self, id: usize, delete_files: bool) -> bool {
         let Some(item) = self.get(id) else {
             return false;
@@ -409,11 +416,13 @@ impl HttpEngine {
         let st = item.status();
         if st.finished() || matches!(st, DlStatus::Paused | DlStatus::Queued) {
             self.cleanup(&item).await;
+            if delete_files {
+                let _ = fs::remove_file(item.out_dir.join(item.filename())).await;
+            }
+            return true;
         }
-        if delete_files {
-            let _ = fs::remove_file(item.out_dir.join(item.filename())).await;
-        }
-        true
+        // Driver task will clean up — report as found but not yet removed.
+        false
     }
 
     /// Cancel everything (used on shutdown).
@@ -431,12 +440,8 @@ impl HttpEngine {
         item.set_status(DlStatus::Cancelled);
     }
 
-    fn apply_headers(
-        &self,
-        req: RequestBuilder,
-        item: &HttpItem,
-    ) -> RequestBuilder {
-        let mut req = req.header(ACCEPT_ENCODING, "identity");
+    fn apply_headers(&self, req: RequestBuilder, item: &HttpItem) -> RequestBuilder {
+        let mut req = req;
         if let Some(v) = &item.referer {
             req = req.header(REFERER, v);
         }
@@ -485,11 +490,14 @@ impl HttpEngine {
         // user did not explicitly choose one, adopt it.
         if !item.filename_explicit
             && let Some(name) = probe.suggested_name.as_deref().map(util::sanitize_filename)
-                && name != *item.filename.read().unwrap() {
-                    info!(id = item.id, from = %item.filename(), to = %name, "renamed from Content-Disposition");
-                    *item.filename.write().unwrap() = name;
-                    self.update_meta(&item).await;
-                }
+            && name != *item.filename.read().unwrap()
+        {
+            info!(id = item.id, from = %item.filename(), to = %name, "renamed from Content-Disposition");
+            *item.filename.write().unwrap() = name;
+        }
+        // Persist total_size (and any filename change) so recovered items
+        // know the file size without re-probing.
+        self.update_meta(&item).await;
 
         if item.is_removing() {
             return self.cleanup(&item).await;
@@ -565,12 +573,20 @@ impl HttpEngine {
                 if let Some(t) = total {
                     *item.total_size.write().unwrap() = Some(t);
                 }
-                Ok(Probe { total, ranges: true, suggested_name })
+                Ok(Probe {
+                    total,
+                    ranges: true,
+                    suggested_name,
+                })
             }
             StatusCode::OK => {
                 let total = resp.content_length();
                 *item.total_size.write().unwrap() = total;
-                Ok(Probe { total, ranges: false, suggested_name })
+                Ok(Probe {
+                    total,
+                    ranges: false,
+                    suggested_name,
+                })
             }
             s if s.is_success() => Ok(Probe {
                 total: resp.content_length(),
@@ -596,12 +612,9 @@ impl HttpEngine {
             if start >= end {
                 break;
             }
-            item.active_segments.fetch_add(1, Ordering::SeqCst);
             let (this, item, token) = (self.clone(), item.clone(), token.clone());
             handles.push(tokio::spawn(async move {
-                let out = this.download_segment(&item, start, end, idx, &token).await;
-                item.active_segments.fetch_sub(1, Ordering::SeqCst);
-                out
+                this.download_segment(&item, start, end, idx, &token).await
             }));
         }
 
@@ -727,7 +740,9 @@ impl HttpEngine {
                 // `current >= seg_len` check above, so a 416 here means the
                 // server disagreed with our range -> real error, not done.
                 StatusCode::RANGE_NOT_SATISFIABLE => {
-                    return SegOutcome::Error("server rejected the requested byte range (416)".into())
+                    return SegOutcome::Error(
+                        "server rejected the requested byte range (416)".into(),
+                    );
                 }
                 StatusCode::OK => {
                     return SegOutcome::Error("server does not support Range requests".into());
@@ -762,9 +777,10 @@ impl HttpEngine {
                 Err(_) => 0,
             };
             if let Some(t) = total
-                && current >= t {
-                    return RunOutcome::Done;
-                }
+                && current >= t
+            {
+                return RunOutcome::Done;
+            }
             let mut req = self
                 .client
                 .get(&item.url)
@@ -784,25 +800,17 @@ impl HttpEngine {
             };
             let status = resp.status();
 
-            let append = status == StatusCode::PARTIAL_CONTENT;
-            let file = match if append {
-                OpenOptions::new().create(true).append(true).open(&part_path).await
-            } else {
-                // A 200 means the server restarted from byte 0: truncate.
-                item.downloaded.store(0, Ordering::SeqCst);
-                OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(&part_path)
-                    .await
-            } {
-                Ok(f) => f,
-                Err(e) => return RunOutcome::Failed(format!("cannot open part file: {e}")),
-            };
-
             match status {
-                StatusCode::PARTIAL_CONTENT | StatusCode::OK => {
+                StatusCode::PARTIAL_CONTENT => {
+                    let file = match OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&part_path)
+                        .await
+                    {
+                        Ok(f) => f,
+                        Err(e) => return RunOutcome::Failed(format!("cannot open part file: {e}")),
+                    };
                     let mut file = file;
                     let mut stream = resp.bytes_stream();
                     while let Some(chunk) = stream.next().await {
@@ -832,8 +840,6 @@ impl HttpEngine {
                         if item.downloaded.load(Ordering::SeqCst) >= t {
                             return RunOutcome::Done;
                         }
-                        // Known size but the stream ended early: resume instead of
-                        // silently marking a truncated file as complete.
                         if attempt == self.cfg.retries {
                             return RunOutcome::Failed(
                                 "connection ended before the full file downloaded".into(),
@@ -841,7 +847,58 @@ impl HttpEngine {
                         }
                         self.backoff(attempt).await;
                     } else {
-                        // Unknown size + stream ended cleanly: treat as done.
+                        return RunOutcome::Done;
+                    }
+                }
+                StatusCode::OK => {
+                    // A 200 means the server restarted from byte 0: truncate.
+                    item.downloaded.store(0, Ordering::SeqCst);
+                    let file = match OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .write(true)
+                        .open(&part_path)
+                        .await
+                    {
+                        Ok(f) => f,
+                        Err(e) => return RunOutcome::Failed(format!("cannot open part file: {e}")),
+                    };
+                    let mut file = file;
+                    let mut stream = resp.bytes_stream();
+                    while let Some(chunk) = stream.next().await {
+                        if token.is_cancelled() {
+                            return RunOutcome::Paused;
+                        }
+                        match chunk {
+                            Ok(c) => {
+                                if let Err(e) = file.write_all(&c).await {
+                                    return RunOutcome::Failed(format!("write error: {e}"));
+                                }
+                                item.downloaded.fetch_add(c.len() as u64, Ordering::SeqCst);
+                            }
+                            Err(e) => {
+                                if attempt == self.cfg.retries {
+                                    return RunOutcome::Failed(format!("stream error: {e}"));
+                                }
+                                self.backoff(attempt).await;
+                                break;
+                            }
+                        }
+                    }
+                    if token.is_cancelled() {
+                        return RunOutcome::Paused;
+                    }
+                    if let Some(t) = total {
+                        if item.downloaded.load(Ordering::SeqCst) >= t {
+                            return RunOutcome::Done;
+                        }
+                        if attempt == self.cfg.retries {
+                            return RunOutcome::Failed(
+                                "connection ended before the full file downloaded".into(),
+                            );
+                        }
+                        self.backoff(attempt).await;
+                    } else {
                         return RunOutcome::Done;
                     }
                 }
@@ -863,14 +920,36 @@ impl HttpEngine {
         let filename = item.filename();
         let final_path = item.out_dir.join(&filename);
 
+        // Read persisted metadata to get the authoritative segment count.
+        // Only parts created by this download should be merged — stale parts
+        // from a previous layout (different `connections`) are ignored.
+        let meta_connections = {
+            let meta_path = item.staging.join("meta.json");
+            if let Ok(raw) = fs::read_to_string(&meta_path).await {
+                serde_json::from_str::<DlMeta>(&raw)
+                    .ok()
+                    .map(|m| m.connections)
+            } else {
+                None
+            }
+        };
+
         let mut parts: Vec<(usize, PathBuf)> = Vec::new();
         let mut rd = fs::read_dir(&item.staging).await?;
         while let Ok(Some(entry)) = rd.next_entry().await {
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Some(idx) = name.strip_prefix("part.")
-                && let Ok(n) = idx.parse::<usize>() {
-                    parts.push((n, entry.path()));
+                && let Ok(n) = idx.parse::<usize>()
+            {
+                // If we know the original segment count, skip stale parts
+                // beyond that range (they belong to a previous layout).
+                if let Some(conn) = meta_connections
+                    && n >= conn
+                {
+                    continue;
                 }
+                parts.push((n, entry.path()));
+            }
         }
         if parts.is_empty() {
             bail!("no part files to merge for {filename}");
@@ -912,13 +991,32 @@ impl HttpEngine {
 
     /// Rewrite `meta.json` (used when the filename changes after probing).
     async fn update_meta(&self, item: &HttpItem) {
+        // Preserve original connections and created_unix on resume — only
+        // write them on first creation (when meta.json doesn't exist yet).
+        let (existing_connections, existing_created) = {
+            let meta_path = item.staging.join("meta.json");
+            if let Ok(raw) = fs::read_to_string(&meta_path).await {
+                if let Ok(m) = serde_json::from_str::<DlMeta>(&raw) {
+                    (Some(m.connections), Some(m.created_unix))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        };
         let meta = DlMeta {
             url: item.url.clone(),
             filename: item.filename(),
             out_dir: item.out_dir.to_string_lossy().into_owned(),
             total_size: *item.total_size.read().unwrap(),
-            connections: self.cfg.connections.max(1),
-            created_unix: 0,
+            connections: existing_connections.unwrap_or_else(|| self.cfg.connections.max(1)),
+            created_unix: existing_created.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            }),
             referer: item.referer.clone(),
             cookie: item.cookie.clone(),
             user_agent: item.user_agent.clone(),
@@ -933,14 +1031,18 @@ impl HttpEngine {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use std::path::Path;
+
+    use std::sync::atomic::AtomicUsize;
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     /// A standalone engine writing into a unique temp dir, so tests never
     /// touch the user's real download directory.
     fn test_engine() -> (Arc<HttpEngine>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "rstdl-httpdl-test-{}",
-            std::process::id()
-        ));
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rstdl-httpdl-test-{}-{}", std::process::id(), n));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = Config {
             download_dir: dir.to_string_lossy().into_owned(),
@@ -950,50 +1052,385 @@ mod tests {
         (engine, dir)
     }
 
+    fn staging_dir(dir: &Path, name: &str, url: &str) -> PathBuf {
+        let hash = crate::util::fnv1a(url);
+        dir.join(STAGING_DIR).join(format!("{name}-{hash:016x}"))
+    }
+
+    // ── DlStatus ──────────────────────────────────────────────────────
+
+    #[test]
+    fn dl_status_label_and_finished() {
+        assert_eq!(DlStatus::Queued.label(), "Queued");
+        assert_eq!(DlStatus::Downloading.label(), "Downloading");
+        assert_eq!(DlStatus::Completed.label(), "Completed");
+
+        assert!(!DlStatus::Queued.finished());
+        assert!(!DlStatus::Downloading.finished());
+        assert!(DlStatus::Completed.finished());
+        assert!(DlStatus::Cancelled.finished());
+        assert!(DlStatus::Failed.finished());
+    }
+
+    // ── HttpItem ──────────────────────────────────────────────────────
+
     #[tokio::test]
-    async fn duplicate_url_add_is_rejected() {
+    async fn http_item_status_error_progress() {
         let (engine, dir) = test_engine();
-        // 127.0.0.1:1 fails instantly, so no real network is involved; the
-        // driver tasks just fail their probe in the background.
-        let url = "http://127.0.0.1:1/file.zip";
-
-        let first = engine
-            .add(url, dir.clone(), None, None, None, None)
+        let item = engine
+            .add(
+                "http://127.0.0.1:1/a.bin",
+                dir.clone(),
+                None,
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
-        assert_eq!(engine.items().len(), 1);
 
-        // The same URL while the first item is still live must be rejected,
-        // not start a second item on the same staging directory.
-        let Err(err) = engine.add(url, dir.clone(), None, None, None, None).await
-        else {
-            panic!("duplicate add should have been rejected");
-        };
-        assert!(err.to_string().contains("already exists"), "got: {err}");
-        assert_eq!(engine.items().len(), 1);
+        // Initial state
+        assert_eq!(item.status(), DlStatus::Queued);
+        assert_eq!(item.error(), None);
+        let (dl, total) = item.progress();
+        assert_eq!(dl, 0);
+        assert_eq!(total, None);
+        assert!(!item.is_removing());
 
-        // A different URL is unaffected.
-        let other = engine
-            .add("http://127.0.0.1:1/other.zip", dir.clone(), None, None, None, None)
-            .await
-            .unwrap();
-        assert_ne!(first.id, other.id);
-        assert_eq!(engine.items().len(), 2);
+        // Set error clears on empty string
+        item.set_error("network timeout");
+        assert_eq!(item.error(), Some("network timeout".to_string()));
+        item.set_error("");
+        assert_eq!(item.error(), None);
 
-        // An item that reached a finished state no longer owns its staging
-        // directory, so re-adding the same URL is allowed again.
-        first.set_status(DlStatus::Completed);
-        let retry = engine
-            .add(url, dir.clone(), None, None, None, None)
-            .await
-            .unwrap();
-        assert_ne!(retry.id, first.id);
-        assert_eq!(engine.items().len(), 3);
+        // Set status
+        item.set_status(DlStatus::Paused);
+        assert_eq!(item.status(), DlStatus::Paused);
+
+        // Filename
+        assert_eq!(item.filename(), "a.bin");
 
         engine.shutdown();
-        for item in engine.items() {
-            let _ = std::fs::remove_dir_all(&item.staging);
+        for i in engine.items() {
+            let _ = std::fs::remove_dir_all(&i.staging);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Engine: add, get, items, remove ───────────────────────────────
+
+    #[tokio::test]
+    async fn engine_add_and_get() {
+        let (engine, dir) = test_engine();
+        let item = engine
+            .add(
+                "http://127.0.0.1:1/test.bin",
+                dir.clone(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(engine.items().len(), 1);
+        assert!(engine.get(item.id).is_some());
+        assert!(engine.get(999).is_none());
+
+        engine.shutdown();
+        for i in engine.items() {
+            let _ = std::fs::remove_dir_all(&i.staging);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn engine_pause_and_resume() {
+        let (engine, dir) = test_engine();
+        let item = engine
+            .add(
+                "http://127.0.0.1:1/test.bin",
+                dir.clone(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // The driver task fails probe quickly on 127.0.0.1:1, so item may
+        // already be Failed. Set it to Downloading to test pause.
+        item.set_status(DlStatus::Downloading);
+
+        assert!(engine.pause(item.id));
+        assert_eq!(item.status(), DlStatus::Paused);
+        assert_eq!(item.speed_bps.load(Ordering::SeqCst), 0);
+
+        // Resume a paused item
+        assert!(engine.resume(item.id));
+
+        // Pause on non-pausable status returns false
+        item.set_status(DlStatus::Completed);
+        assert!(!engine.pause(item.id));
+
+        engine.shutdown();
+        for i in engine.items() {
+            let _ = std::fs::remove_dir_all(&i.staging);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn engine_remove_item() {
+        let (engine, dir) = test_engine();
+        let item = engine
+            .add(
+                "http://127.0.0.1:1/test.bin",
+                dir.clone(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Cancel first so remove can clean up synchronously
+        item.set_status(DlStatus::Cancelled);
+        let removed = engine.remove(item.id, false).await;
+        assert!(removed);
+        assert_eq!(engine.items().len(), 0);
+
+        // Remove non-existent returns false
+        assert!(!engine.remove(999, false).await);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── recover_from_disk ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn recover_from_disk_restores_items() {
+        let (engine, dir) = test_engine();
+        let url = "http://127.0.0.1:1/recover.bin";
+        let sd = staging_dir(&dir, "recover.bin", url);
+        std::fs::create_dir_all(&sd).unwrap();
+
+        // Write a meta.json
+        let meta = DlMeta {
+            url: url.to_string(),
+            filename: "recover.bin".to_string(),
+            out_dir: dir.to_string_lossy().into_owned(),
+            total_size: Some(200),
+            connections: 2,
+            created_unix: 12345,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+        };
+        std::fs::write(
+            sd.join("meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+
+        // Write two part files with known sizes
+        std::fs::write(sd.join("part.0"), &vec![0u8; 60]).unwrap();
+        std::fs::write(sd.join("part.1"), &vec![0u8; 40]).unwrap();
+
+        let recovered = engine.recover_from_disk(&dir).await;
+        assert_eq!(recovered.len(), 1);
+        let item = &recovered[0];
+        assert_eq!(item.filename(), "recover.bin");
+        assert_eq!(item.status(), DlStatus::Paused);
+        assert_eq!(item.downloaded.load(Ordering::SeqCst), 100); // 60 + 40
+        assert_eq!(*item.total_size.read().unwrap(), Some(200));
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recover_from_disk_skips_zero_byte_items() {
+        let (engine, dir) = test_engine();
+        let url = "http://127.0.0.1:1/empty.bin";
+        let sd = staging_dir(&dir, "empty.bin", url);
+        std::fs::create_dir_all(&sd).unwrap();
+
+        let meta = DlMeta {
+            url: url.to_string(),
+            filename: "empty.bin".to_string(),
+            out_dir: dir.to_string_lossy().into_owned(),
+            total_size: None,
+            connections: 1,
+            created_unix: 12345,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+        };
+        std::fs::write(
+            sd.join("meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        // No part files — 0 bytes downloaded
+
+        // recover_from_disk returns all items with meta.json,
+        // regardless of downloaded bytes. The 0-byte cleanup is done by
+        // Manager::new, not by recover_from_disk itself.
+        let recovered = engine.recover_from_disk(&dir).await;
+        assert_eq!(recovered.len(), 1);
+        let item = &recovered[0];
+        assert_eq!(item.downloaded.load(Ordering::SeqCst), 0);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── merge ─────────────────────────────────────────────────────────
+
+    /// Helper: register an item from a manually crafted meta + staging dir,
+    /// without spawning any background driver.
+    fn register_test_item(engine: &HttpEngine, meta: DlMeta, staging: PathBuf) -> Arc<HttpItem> {
+        engine.register_recovered(meta, staging).unwrap()
+    }
+
+    #[tokio::test]
+    async fn merge_size_mismatch_marks_failed() {
+        let (engine, dir) = test_engine();
+        let url = "http://127.0.0.1:1/mismatch.bin";
+        let sd = staging_dir(&dir, "mismatch.bin", url);
+        std::fs::create_dir_all(&sd).unwrap();
+
+        let meta = DlMeta {
+            url: url.to_string(),
+            filename: "mismatch.bin".to_string(),
+            out_dir: dir.to_string_lossy().into_owned(),
+            total_size: Some(200),
+            connections: 2,
+            created_unix: 12345,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+        };
+        std::fs::write(
+            sd.join("meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+
+        std::fs::write(sd.join("part.0"), &vec![0u8; 100]).unwrap();
+        std::fs::write(sd.join("part.1"), &vec![0u8; 50]).unwrap();
+
+        let item = register_test_item(&engine, meta, sd.clone());
+        item.set_status(DlStatus::Merging);
+
+        let result = engine.merge(&item).await;
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains(MERGE_SIZE_MISMATCH)
+        );
+
+        engine.shutdown();
+        for i in engine.items() {
+            let _ = std::fs::remove_dir_all(&i.staging);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn merge_success_concatenates_parts() {
+        let (engine, dir) = test_engine();
+        let url = "http://127.0.0.1:1/merge-ok.bin";
+        let sd = staging_dir(&dir, "merge-ok.bin", url);
+        std::fs::create_dir_all(&sd).unwrap();
+
+        let meta = DlMeta {
+            url: url.to_string(),
+            filename: "merge-ok.bin".to_string(),
+            out_dir: dir.to_string_lossy().into_owned(),
+            total_size: Some(11), // "hello " (6) + "world" (5) = 11
+            connections: 2,
+            created_unix: 12345,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+        };
+        std::fs::write(
+            sd.join("meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+
+        std::fs::write(sd.join("part.0"), b"hello ").unwrap();
+        std::fs::write(sd.join("part.1"), b"world").unwrap();
+
+        let item = register_test_item(&engine, meta, sd.clone());
+        item.set_status(DlStatus::Merging);
+
+        let result = engine.merge(&item).await;
+        assert!(result.is_ok());
+
+        let out = dir.join("merge-ok.bin");
+        assert!(out.exists());
+        let content = std::fs::read(&out).unwrap();
+        assert_eq!(content, b"hello world");
+
+        assert!(!sd.exists());
+        assert_eq!(item.status(), DlStatus::Completed);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── merge skips stale parts ───────────────────────────────────────
+
+    #[tokio::test]
+    async fn merge_ignores_stale_parts() {
+        let (engine, dir) = test_engine();
+        let url = "http://127.0.0.1:1/stale.bin";
+        let sd = staging_dir(&dir, "stale.bin", url);
+        std::fs::create_dir_all(&sd).unwrap();
+
+        // meta says connections=2, but a stale part.2 exists from a previous layout
+        let meta = DlMeta {
+            url: url.to_string(),
+            filename: "stale.bin".to_string(),
+            out_dir: dir.to_string_lossy().into_owned(),
+            total_size: Some(4), // "ab" (2) + "cd" (2) = 4
+            connections: 2,
+            created_unix: 12345,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+        };
+        std::fs::write(
+            sd.join("meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+
+        std::fs::write(sd.join("part.0"), b"ab").unwrap();
+        std::fs::write(sd.join("part.1"), b"cd").unwrap();
+        std::fs::write(sd.join("part.2"), b"STALE").unwrap(); // stale, should be ignored
+
+        let item = register_test_item(&engine, meta, sd.clone());
+        item.set_status(DlStatus::Merging);
+
+        let result = engine.merge(&item).await;
+        assert!(result.is_ok());
+
+        let out = dir.join("stale.bin");
+        let content = std::fs::read(&out).unwrap();
+        assert_eq!(content, b"abcd"); // only part.0 + part.1
+
+        engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

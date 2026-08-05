@@ -59,7 +59,8 @@ if (Test-Path $Ext) {
 
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($UserPath -notlike "*$Bin*") {
-    [Environment]::SetEnvironmentVariable("Path", "$UserPath;$Bin", "User")
+    $NewPath = if ($UserPath) { "$UserPath;$Bin" } else { $Bin }
+    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
     Write-Host "==> added $Bin to your user PATH (open a new terminal to use it)"
 }
 

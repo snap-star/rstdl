@@ -10,7 +10,8 @@
 //! presets live and `r` re-reads the config file — both without a restart.
 
 use ratatui::style::Color;
-use serde::{Deserialize, Serialize};/// Raw theme as stored in the config file. Every color is `None` unless the
+use serde::{Deserialize, Serialize};
+/// Raw theme as stored in the config file. Every color is `None` unless the
 /// user wrote it; the active value comes from (in order) the explicit key, the
 /// selected [`ThemeConfig::preset`] palette, or the built-in fallback.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -289,7 +290,10 @@ mod tests {
         for name in ThemeConfig::PRESET_NAMES {
             assert!(ThemeConfig::preset(name).is_some(), "{name} unknown");
         }
-        assert_eq!(ThemeConfig::preset("SOLARIZED").unwrap().preset, "solarized");
+        assert_eq!(
+            ThemeConfig::preset("SOLARIZED").unwrap().preset,
+            "solarized"
+        );
         assert_eq!(ThemeConfig::preset("bogus"), None);
     }
 

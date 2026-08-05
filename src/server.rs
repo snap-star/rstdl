@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde::Deserialize;
-use serde_json::{json, Value};
-use tower_http::cors::CorsLayer;
+use serde_json::{Value, json};
 use tracing::info;
 
 use crate::manager::{ItemKind, Manager};
@@ -30,9 +30,9 @@ pub struct AddDownloadReq {
     pub user_agent: Option<String>,
 }
 
-/// Run the browser-trigger server until the process exits.
-pub async fn serve(mgr: Arc<Manager>) -> Result<()> {
-    let app = Router::new()
+/// Build the axum [`Router`] — exposed for integration tests.
+pub(crate) fn app(mgr: Arc<Manager>) -> Router {
+    Router::new()
         .route("/", get(root))
         .route("/status", get(status))
         .route("/items", get(items))
@@ -40,12 +40,19 @@ pub async fn serve(mgr: Arc<Manager>) -> Result<()> {
         .route("/download", post(add_download))
         .route("/torrent", post(add_torrent))
         .route("/stop-seeding", post(stop_seeding))
-        .layer(CorsLayer::permissive())
-        .with_state(mgr.clone());
+        .layer(middleware::from_fn(reject_cross_origin))
+        .with_state(mgr)
+}
+
+/// Run the browser-trigger server until the process exits.
+pub async fn serve(mgr: Arc<Manager>) -> Result<()> {
+    let app = app(mgr.clone());
 
     let addr = SocketAddr::from(([127, 0, 0, 1], mgr.cfg.browser_port));
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
-        anyhow::anyhow!("cannot bind browser-trigger API on {addr}: {e} (is another rstdl already running?)")
+        anyhow::anyhow!(
+            "cannot bind browser-trigger API on {addr}: {e} (is another rstdl already running?)"
+        )
     })?;
     info!("browser-trigger API listening on http://{addr}");
     eprintln!("rstdl browser-trigger API: http://{addr}");
@@ -76,21 +83,22 @@ async fn status(State(mgr): State<Arc<Manager>>) -> Json<Value> {
 
 async fn items(State(mgr): State<Arc<Manager>>) -> Json<Value> {
     let snap = mgr.snapshot();
-    Json(json!(snap
-        .iter()
-        .map(|i| json!({
-            "id": i.id,
-            "kind": if i.kind == ItemKind::Http { "http" } else { "torrent" },
-            "name": i.name,
-            "status": i.status,
-            "progress": i.progress,
-            "downloaded": i.downloaded,
-            "total": i.total,
-            "speed_bps": i.speed_bps as u64,
-            "peers": i.peers,
-            "error": i.error,
-        }))
-        .collect::<Vec<_>>()))
+    Json(json!(
+        snap.iter()
+            .map(|i| json!({
+                "id": i.id,
+                "kind": if i.kind == ItemKind::Http { "http" } else { "torrent" },
+                "name": i.name,
+                "status": i.status,
+                "progress": i.progress,
+                "downloaded": i.downloaded,
+                "total": i.total,
+                "speed_bps": i.speed_bps as u64,
+                "peers": i.peers,
+                "error": i.error,
+            }))
+            .collect::<Vec<_>>()
+    ))
 }
 
 /// Query parameter for [`events`]: return only events with `seq > since`.
@@ -103,10 +111,7 @@ struct EventsQuery {
 /// Notification history (Completed / Failed / Corrupt) with sequence numbers,
 /// for the browser extension and external watchers. `?since=N` returns only
 /// events newer than `N`; the response's `seq` is the new high-water mark.
-async fn events(
-    State(mgr): State<Arc<Manager>>,
-    Query(q): Query<EventsQuery>,
-) -> Json<Value> {
+async fn events(State(mgr): State<Arc<Manager>>, Query(q): Query<EventsQuery>) -> Json<Value> {
     let (seq, evs) = mgr.notifier.events_since(q.since);
     Json(json!({
         "seq": seq,
@@ -127,10 +132,16 @@ async fn add_download(
         return Err(bad("url is required"));
     }
     match mgr
-        .add_http(&req.url, req.filename, req.referer, req.cookie, req.user_agent)
+        .add_http(
+            &req.url,
+            req.filename,
+            req.referer,
+            req.cookie,
+            req.user_agent,
+        )
         .await
     {
-        Ok(id) => Ok(Json(json!({ "ok": true, "id": id }))),
+        Ok(id) => Ok(Json(json!({ "ok": true, "kind": "http", "id": id }))),
         Err(e) => Err(bad(&e.to_string())),
     }
 }
@@ -141,18 +152,19 @@ async fn add_torrent(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     // Try a JSON body like { "url": "magnet:?..." } first.
     if let Ok(v) = serde_json::from_slice::<Value>(&body)
-        && let Some(url) = v.get("url").and_then(|u| u.as_str()) {
-            return match mgr.add_torrent_source(url).await {
-                Ok(id) => Ok(Json(json!({ "ok": true, "id": id }))),
-                Err(e) => Err(bad(&e.to_string())),
-            };
-        }
+        && let Some(url) = v.get("url").and_then(|u| u.as_str())
+    {
+        return match mgr.add_torrent_source(url).await {
+            Ok(id) => Ok(Json(json!({ "ok": true, "kind": "torrent", "id": id }))),
+            Err(e) => Err(bad(&e.to_string())),
+        };
+    }
     // Also accept a raw `magnet:...` string in the body.
     if let Ok(text) = std::str::from_utf8(&body) {
         let t = text.trim();
         if t.starts_with("magnet:") {
             return match mgr.add_torrent_source(t).await {
-                Ok(id) => Ok(Json(json!({ "ok": true, "id": id }))),
+                Ok(id) => Ok(Json(json!({ "ok": true, "kind": "torrent", "id": id }))),
                 Err(e) => Err(bad(&e.to_string())),
             };
         }
@@ -162,14 +174,12 @@ async fn add_torrent(
         return Err(bad("empty body"));
     }
     match mgr.add_torrent_bytes(body).await {
-        Ok(id) => Ok(Json(json!({ "ok": true, "id": id }))),
+        Ok(id) => Ok(Json(json!({ "ok": true, "kind": "torrent", "id": id }))),
         Err(e) => Err(bad(&e.to_string())),
     }
 }
 
-async fn stop_seeding(
-    State(mgr): State<Arc<Manager>>,
-) -> Json<Value> {
+async fn stop_seeding(State(mgr): State<Arc<Manager>>) -> Json<Value> {
     match mgr.stop_seeding().await {
         Ok(count) => Json(json!({ "ok": true, "paused": count })),
         Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
@@ -177,5 +187,241 @@ async fn stop_seeding(
 }
 
 fn bad(msg: &str) -> (StatusCode, Json<Value>) {
-    (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": msg })))
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "ok": false, "error": msg })),
+    )
+}
+
+/// Middleware that rejects cross-origin requests. Only same-origin (no Origin
+/// header) and `chrome-extension://` origins are allowed. This prevents
+/// arbitrary web pages from using the local API to trigger downloads.
+async fn reject_cross_origin(
+    req: axum::http::Request<axum::body::Body>,
+    next: Next,
+) -> Result<axum::http::Response<axum::body::Body>, StatusCode> {
+    if let Some(origin) = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        && !origin.starts_with("chrome-extension://")
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(req).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    /// Shared test manager — created once (librqbit binds a DHT port, so
+    /// creating multiple sessions in parallel fails).
+    async fn test_app() -> Arc<Manager> {
+        use tokio::sync::OnceCell;
+        static MGR: OnceCell<Arc<Manager>> = OnceCell::const_new();
+        MGR.get_or_init(Manager::for_test).await.clone()
+    }
+
+    #[tokio::test]
+    async fn root_returns_usage_text() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("rstdl local API"));
+    }
+
+    #[tokio::test]
+    async fn status_returns_json() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["app"], "rstdl");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert!(v["items"].is_number());
+    }
+
+    #[tokio::test]
+    async fn items_returns_array() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .uri("/items")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(v.is_array());
+    }
+
+    #[tokio::test]
+    async fn events_returns_seq_and_array() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .uri("/events?since=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["seq"].is_number());
+        assert!(v["events"].is_array());
+    }
+
+    #[tokio::test]
+    async fn download_rejects_empty_url() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/download")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"url":""}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn download_accepts_valid_url() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/download")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"url":"http://127.0.0.1:1/test.bin"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["kind"], "http");
+        assert!(v["id"].is_number());
+    }
+
+    #[tokio::test]
+    async fn torrent_empty_body_returns_400() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/torrent")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn cross_origin_rejected() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .header("origin", "http://evil.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn chrome_extension_origin_allowed() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .header("origin", "chrome-extension://abc123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn no_origin_header_allowed() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn stop_seeding_returns_ok() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/stop-seeding")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["paused"], 0);
+    }
 }

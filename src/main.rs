@@ -17,7 +17,7 @@ mod util;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
@@ -113,9 +113,14 @@ async fn main() -> Result<()> {
                 cfg.notifications.bell,
                 cfg.notifications.command,
             );
-            println!("presets    : {}", crate::theme::ThemeConfig::PRESET_NAMES.join(", "));
-            println!("theme      : preset={}, events={}, title={}, border={}",
-                cfg.theme.preset, theme.events, theme.title, theme.border);
+            println!(
+                "presets    : {}",
+                crate::theme::ThemeConfig::PRESET_NAMES.join(", ")
+            );
+            println!(
+                "theme      : preset={}, events={}, title={}, border={}",
+                cfg.theme.preset, theme.events, theme.title, theme.border
+            );
             println!("  (TUI: `u` toggles units, `t` cycles presets, `r` reloads config.toml)");
             Ok(())
         }
@@ -129,9 +134,8 @@ fn init_logging() -> Result<()> {
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
     // Keep the non-blocking guard alive for the whole process.
     std::mem::forget(guard);
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new("rstdl=info,librqbit=info,hyper=warn,reqwest=warn,tower_http=warn")
-    });
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("rstdl=info,librqbit=info,hyper=warn,reqwest=warn"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(non_blocking)
@@ -196,9 +200,7 @@ fn spawn_services(mgr: Arc<Manager>) {
 async fn default_port(port: Option<u16>) -> u16 {
     match port {
         Some(p) => p,
-        None => Config::load()
-            .map(|c| c.browser_port)
-            .unwrap_or(4578),
+        None => Config::load().map(|c| c.browser_port).unwrap_or(4578),
     }
 }
 
@@ -211,7 +213,7 @@ async fn cli_add(
 ) -> Result<()> {
     let port = default_port(port).await;
     let client = reqwest::Client::new();
-    let endpoint = if url.starts_with("magnet:") || is_torrent_url(url) {
+    let endpoint = if url.starts_with("magnet:") || util::is_torrent_url(url) {
         "/torrent"
     } else {
         "/download"
@@ -234,7 +236,8 @@ async fn cli_add(
         })?;
     let json: serde_json::Value = resp.json().await?;
     if json["ok"] == true {
-        println!("added #{id}", id = json["id"]);
+        let kind = json["kind"].as_str().unwrap_or("?");
+        println!("added {kind}#{id}", id = json["id"]);
         Ok(())
     } else {
         bail!("server error: {}", json["error"])
@@ -293,8 +296,4 @@ async fn cli_stop_seeding(port: Option<u16>) -> Result<()> {
     } else {
         bail!("server error: {}", json["error"])
     }
-}
-
-fn is_torrent_url(url: &str) -> bool {
-    url.split('?').next().unwrap_or(url).ends_with(".torrent")
 }
