@@ -1145,6 +1145,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Regression test for issue #1: two items for the same URL must never
+    /// share a staging directory (its path is derived from the filename + URL
+    /// hash), or their segments would append to the same `part.N` files and
+    /// corrupt both downloads.
+    #[tokio::test]
+    async fn duplicate_url_add_is_rejected() {
+        let (engine, dir) = test_engine();
+        let url = "http://127.0.0.1:1/dup.bin";
+
+        let first = engine
+            .add(url, dir.clone(), None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(engine.items().len(), 1);
+
+        // The same URL while the first item is still live must be rejected,
+        // not start a second item on the same staging directory.
+        let Err(err) = engine.add(url, dir.clone(), None, None, None, None).await else {
+            panic!("duplicate add should have been rejected");
+        };
+        assert!(err.to_string().contains("already exists"), "got: {err}");
+        assert_eq!(engine.items().len(), 1);
+
+        // A different URL is unaffected.
+        let other = engine
+            .add(
+                "http://127.0.0.1:1/other.bin",
+                dir.clone(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(first.id, other.id);
+        assert_eq!(engine.items().len(), 2);
+
+        // A finished (Completed) item no longer owns its staging directory,
+        // so re-adding the same URL starts a fresh download.
+        first.set_status(DlStatus::Completed);
+        let retry = engine
+            .add(url, dir.clone(), None, None, None, None)
+            .await
+            .unwrap();
+        assert_ne!(retry.id, first.id);
+        assert_eq!(engine.items().len(), 3);
+
+        engine.shutdown();
+        for i in engine.items() {
+            let _ = std::fs::remove_dir_all(&i.staging);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn engine_pause_and_resume() {
         let (engine, dir) = test_engine();
