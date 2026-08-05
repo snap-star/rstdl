@@ -160,6 +160,10 @@ pub struct HttpEngine {
     next_id: AtomicUsize,
     semaphore: Arc<Semaphore>,
     cfg: Arc<Config>,
+    /// Serializes `add()` so the duplicate-URL check and the map insert are
+    /// atomic: two concurrent adds of the same URL could otherwise both pass
+    /// the check and end up with items that share a staging directory.
+    add_lock: tokio::sync::Mutex<()>,
 }
 
 impl HttpEngine {
@@ -174,6 +178,7 @@ impl HttpEngine {
             next_id: AtomicUsize::new(1),
             semaphore: Arc::new(Semaphore::new(cfg.max_concurrent_http.max(1))),
             cfg,
+            add_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -219,6 +224,27 @@ impl HttpEngine {
             cookie,
             user_agent,
         };
+
+        // The staging directory is derived from the filename + URL hash, so
+        // two items for the same URL would share it and their segments would
+        // append to the same `part.N` files concurrently, corrupting both
+        // downloads. Reject a duplicate URL while an existing item still
+        // owns its staging directory. A Completed item has already merged
+        // and deleted its staging, so re-adding a finished download is fine.
+        let _add_guard = self.add_lock.lock().await;
+        {
+            let items = self.items.read().unwrap();
+            if let Some(existing) = items
+                .values()
+                .find(|it| it.url == url && it.status() != DlStatus::Completed)
+            {
+                bail!(
+                    "a download with this URL already exists (#{}, {}) - resume or remove it first",
+                    existing.id,
+                    existing.status().label()
+                );
+            }
+        }
 
         fs::create_dir_all(&out_dir).await?;
         let hash = util::fnv1a(url);
@@ -900,5 +926,72 @@ impl HttpEngine {
         if let Ok(raw) = serde_json::to_vec_pretty(&meta) {
             let _ = fs::write(item.staging.join("meta.json"), raw).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    /// A standalone engine writing into a unique temp dir, so tests never
+    /// touch the user's real download directory.
+    fn test_engine() -> (Arc<HttpEngine>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "rstdl-httpdl-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::default();
+        cfg.download_dir = dir.to_string_lossy().into_owned();
+        let engine = Arc::new(HttpEngine::new(Arc::new(cfg)).expect("engine"));
+        (engine, dir)
+    }
+
+    #[tokio::test]
+    async fn duplicate_url_add_is_rejected() {
+        let (engine, dir) = test_engine();
+        // 127.0.0.1:1 fails instantly, so no real network is involved; the
+        // driver tasks just fail their probe in the background.
+        let url = "http://127.0.0.1:1/file.zip";
+
+        let first = engine
+            .add(url, dir.clone(), None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(engine.items().len(), 1);
+
+        // The same URL while the first item is still live must be rejected,
+        // not start a second item on the same staging directory.
+        let Err(err) = engine.add(url, dir.clone(), None, None, None, None).await
+        else {
+            panic!("duplicate add should have been rejected");
+        };
+        assert!(err.to_string().contains("already exists"), "got: {err}");
+        assert_eq!(engine.items().len(), 1);
+
+        // A different URL is unaffected.
+        let other = engine
+            .add("http://127.0.0.1:1/other.zip", dir.clone(), None, None, None, None)
+            .await
+            .unwrap();
+        assert_ne!(first.id, other.id);
+        assert_eq!(engine.items().len(), 2);
+
+        // An item that reached a finished state no longer owns its staging
+        // directory, so re-adding the same URL is allowed again.
+        first.set_status(DlStatus::Completed);
+        let retry = engine
+            .add(url, dir.clone(), None, None, None, None)
+            .await
+            .unwrap();
+        assert_ne!(retry.id, first.id);
+        assert_eq!(engine.items().len(), 3);
+
+        engine.shutdown();
+        for item in engine.items() {
+            let _ = std::fs::remove_dir_all(&item.staging);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
