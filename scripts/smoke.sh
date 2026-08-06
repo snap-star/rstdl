@@ -50,12 +50,12 @@ echo "== restart serve (should recover + resume) =="
 RUST_LOG=off nohup "$RSTDL" serve -p "$PORT" -o "$TEST/dl" >"$TEST/serve2.log" 2>&1 &
 sleep 3
 echo "-- items after recovery:"
-curl -sf "http://127.0.0.1:$PORT/items" | head -c 700; echo || true
+{ curl -sf "http://127.0.0.1:$PORT/items" | head -c 700; echo; } || true
 echo "-- staging after recovery:"
 ls "$TEST/dl/.rstdl"/*/ 2>/dev/null | head -14 || true
 
 status_of_bigfile() {
-    curl -sf "http://127.0.0.1:$PORT/items" | python3 -c "import sys,json; d=json.load(sys.stdin); print(next((i['status'] for i in d if i['name']=='bigfile.bin'), 'missing'))"
+    { curl -sf "http://127.0.0.1:$PORT/items" | python3 -c "import sys,json; d=json.load(sys.stdin); print(next((i['status'] for i in d if i['name']=='bigfile.bin'), 'missing'))"; } || echo missing
 }
 COMPLETED=0
 for i in $(seq 1 30); do

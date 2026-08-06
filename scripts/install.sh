@@ -1,7 +1,7 @@
 #!/bin/sh
 # rstdl — one-line installer for Linux & macOS.
 #
-#     curl -fsSL https://raw.githubusercontent.com/<REPO>/main/scripts/install.sh | sh
+#     curl -fsSL https://raw.githubusercontent.com/<REPO>/master/scripts/install.sh | sh
 #
 # Downloads the prebuilt binary for your OS/arch from the latest GitHub
 # Release, verifies its sha256 checksum, and installs it to ~/.local/bin

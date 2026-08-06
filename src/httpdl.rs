@@ -16,7 +16,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, COOKIE, RANGE, REFERER, USER_AGENT};
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_RANGE, COOKIE, ETAG, LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
+};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::fs::{self, File, OpenOptions};
@@ -79,6 +81,10 @@ pub struct DlMeta {
     pub total_size: Option<u64>,
     pub connections: usize,
     pub created_unix: u64,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
     pub referer: Option<String>,
     pub cookie: Option<String>,
     pub user_agent: Option<String>,
@@ -94,6 +100,10 @@ pub struct HttpItem {
     pub cookie: Option<String>,
     pub user_agent: Option<String>,
     pub total_size: RwLock<Option<u64>>,
+    /// Validators captured on the most recent probe, used to detect a remotely
+    /// changed file on resume (see `detect_remote_change`).
+    pub etag: RwLock<Option<String>>,
+    pub last_modified: RwLock<Option<String>>,
     pub downloaded: AtomicU64,
     pub speed_bps: AtomicU64,
     status: RwLock<DlStatus>,
@@ -227,6 +237,8 @@ impl HttpEngine {
             total_size: None,
             connections: self.cfg.connections.max(1),
             created_unix: created,
+            etag: None,
+            last_modified: None,
             referer,
             cookie,
             user_agent,
@@ -272,6 +284,8 @@ impl HttpEngine {
             cookie: meta.cookie.clone(),
             user_agent: meta.user_agent.clone(),
             total_size: RwLock::new(None),
+            etag: RwLock::new(None),
+            last_modified: RwLock::new(None),
             downloaded: AtomicU64::new(0),
             speed_bps: AtomicU64::new(0),
             status: RwLock::new(DlStatus::Queued),
@@ -301,6 +315,8 @@ impl HttpEngine {
             cookie: meta.cookie.clone(),
             user_agent: meta.user_agent.clone(),
             total_size: RwLock::new(meta.total_size),
+            etag: RwLock::new(meta.etag),
+            last_modified: RwLock::new(meta.last_modified),
             downloaded: AtomicU64::new(0),
             speed_bps: AtomicU64::new(0),
             status: RwLock::new(DlStatus::Paused),
@@ -509,6 +525,24 @@ impl HttpEngine {
         }
         let probe = probe.expect("probe loop always sets or returns");
 
+        // A download's segment layout is fixed once parts exist on disk: the
+        // persisted `meta.connections` must be reused on resume, otherwise
+        // changing `cfg.connections` between runs desyncs the part files from
+        // merge()'s size validation (see merge). For a fresh item (no parts
+        // yet, e.g. `add()` just queued it and pre-wrote `connections` from
+        // config) we derive the count from the current config instead.
+        let resuming = self.staging_has_parts(&item).await;
+
+        // Before trusting any partial bytes on disk, make sure the remote file
+        // hasn't changed since the download started — otherwise the segments we
+        // reuse belong to a different file and would merge into a corrupt
+        // result. `detect_remote_change` fails the item (staging left intact)
+        // on a mismatch. Must run before `update_meta` overwrites the persisted
+        // validators with the fresh probe values.
+        if resuming && self.detect_remote_change(&item).await {
+            return;
+        }
+
         // If the server suggests a better filename (Content-Disposition) and the
         // user did not explicitly choose one, adopt it.
         if !item.filename_explicit
@@ -532,13 +566,6 @@ impl HttpEngine {
 
         item.set_status(DlStatus::Downloading);
 
-        // A download's segment layout is fixed once parts exist on disk: the
-        // persisted `meta.connections` must be reused on resume, otherwise
-        // changing `cfg.connections` between runs desyncs the part files from
-        // merge()'s size validation (see merge). For a fresh item (no parts
-        // yet, e.g. `add()` just queued it and pre-wrote `connections` from
-        // config) we derive the count from the current config instead.
-        let resuming = self.staging_has_parts(&item).await;
         let persisted_n = if resuming {
             self.read_connections(&item).await
         } else {
@@ -557,7 +584,16 @@ impl HttpEngine {
             } else {
                 1
             };
-            let n = persisted_n.unwrap_or(cfg_n);
+            // The persisted layout is only authoritative while the server still
+            // supports ranges; if it stopped, fall back to a single stream.
+            // Conversely, a download that began single-stream keeps its single
+            // layout even if the server now advertises ranges, because re-
+            // partitioning the existing part.0 is not safe.
+            let n = if ranges {
+                persisted_n.unwrap_or(cfg_n)
+            } else {
+                1
+            };
             if n > 1 {
                 // Segmented resume reuses the persisted segment count (or the
                 // fresh multi-connection count for a new download).
@@ -609,6 +645,18 @@ impl HttpEngine {
         req = self.apply_headers(req, item);
         let resp = req.send().await?;
         let status = resp.status();
+        // Remember the remote validators so a later resume can tell whether the
+        // file changed under us.
+        *item.etag.write().unwrap() = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        *item.last_modified.write().unwrap() = resp
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let suggested_name = resp
             .headers()
             .get(reqwest::header::CONTENT_DISPOSITION)
@@ -1041,41 +1089,81 @@ impl HttpEngine {
         tokio::time::sleep(Duration::from_secs(secs)).await;
     }
 
-    /// Rewrite `meta.json` (used when the filename changes after probing).
-    async fn update_meta(&self, item: &HttpItem) {
-        // Preserve original connections and created_unix on resume — only
-        // write them on first creation (when meta.json doesn't exist yet).
-        let (existing_connections, existing_created) = {
-            let meta_path = item.staging.join("meta.json");
-            if let Ok(raw) = fs::read_to_string(&meta_path).await {
-                if let Ok(m) = serde_json::from_str::<DlMeta>(&raw) {
-                    (Some(m.connections), Some(m.created_unix))
-                } else {
-                    (None, None)
-                }
-            } else {
-                (None, None)
-            }
-        };
-        let meta = DlMeta {
-            url: item.url.clone(),
-            filename: item.filename(),
-            out_dir: item.out_dir.to_string_lossy().into_owned(),
-            total_size: *item.total_size.read().unwrap(),
-            connections: existing_connections.unwrap_or_else(|| self.cfg.connections.max(1)),
-            created_unix: existing_created.unwrap_or(item.created_unix()),
-            referer: item.referer.clone(),
-            cookie: item.cookie.clone(),
-            user_agent: item.user_agent.clone(),
-        };
-        if let Ok(raw) = serde_json::to_vec_pretty(&meta) {
+    // ------------------------------------------------------------------ meta
+    // All reads and writes of `<staging>/meta.json` funnel through the small
+    // helpers below, so the segment layout (`connections`) and the remote
+    // validators (`etag` / `last_modified`) survive a restart consistently.
+
+    /// Load `<staging>/meta.json`, if present and parseable.
+    async fn read_meta(&self, item: &HttpItem) -> Option<DlMeta> {
+        let raw = fs::read_to_string(item.staging.join("meta.json"))
+            .await
+            .ok()?;
+        serde_json::from_str::<DlMeta>(&raw).ok()
+    }
+
+    /// Write `meta` to `<staging>/meta.json` (best effort).
+    async fn write_meta(&self, item: &HttpItem, meta: &DlMeta) {
+        if let Ok(raw) = serde_json::to_vec_pretty(meta) {
             let _ = fs::write(item.staging.join("meta.json"), raw).await;
         }
     }
 
-    // The helper methods below read and write `<staging>/meta.json` and the
-    // `part.N` files so the segment layout survives a resume. The layout is
-    // fixed once parts exist on disk (see the comment in `run`).
+    /// Build a `DlMeta` from the current item state, preserving `connections`
+    /// and `created_unix` from an existing record when provided so a resume
+    /// keeps its layout and birth time.
+    fn render_meta(
+        &self,
+        item: &HttpItem,
+        existing: Option<&DlMeta>,
+        connections: usize,
+    ) -> DlMeta {
+        DlMeta {
+            url: item.url.clone(),
+            filename: item.filename(),
+            out_dir: item.out_dir.to_string_lossy().into_owned(),
+            total_size: *item.total_size.read().unwrap(),
+            connections,
+            created_unix: existing
+                .map(|m| m.created_unix)
+                .unwrap_or_else(|| item.created_unix()),
+            etag: item.etag.read().unwrap().clone(),
+            last_modified: item.last_modified.read().unwrap().clone(),
+            referer: item.referer.clone(),
+            cookie: item.cookie.clone(),
+            user_agent: item.user_agent.clone(),
+        }
+    }
+
+    /// Rewrite `meta.json` (used when the filename changes after probing).
+    async fn update_meta(&self, item: &HttpItem) {
+        // Preserve the original connections and created_unix on resume — only
+        // write them on first creation (when meta.json doesn't exist yet).
+        let existing = self.read_meta(item).await;
+        let connections = existing
+            .as_ref()
+            .map(|m| m.connections)
+            .unwrap_or_else(|| self.cfg.connections.max(1));
+        self.write_meta(
+            item,
+            &self.render_meta(item, existing.as_ref(), connections),
+        )
+        .await;
+    }
+
+    /// The segment count persisted to `meta.connections`, if `meta.json` is
+    /// present and parseable.
+    async fn read_connections(&self, item: &HttpItem) -> Option<usize> {
+        self.read_meta(item).await.map(|m| m.connections)
+    }
+
+    /// Persist the segment/connection count so a future resume reuses the
+    /// same layout. Preserves the created timestamp and validators.
+    async fn persist_connections(&self, item: &HttpItem, n: usize) {
+        let existing = self.read_meta(item).await;
+        self.write_meta(item, &self.render_meta(item, existing.as_ref(), n))
+            .await;
+    }
 
     /// Whether any `part.*` file already exists in this item's staging dir.
     /// A download with parts on disk must resume with its persisted layout.
@@ -1093,42 +1181,58 @@ impl HttpEngine {
         }
     }
 
-    /// The segment count persisted to `meta.connections`, if `meta.json` is
-    /// present and parseable.
-    async fn read_connections(&self, item: &HttpItem) -> Option<usize> {
-        let raw = fs::read_to_string(item.staging.join("meta.json"))
-            .await
-            .ok()?;
-        serde_json::from_str::<DlMeta>(&raw)
-            .ok()
-            .map(|m| m.connections)
+    /// True when the freshly probed file no longer matches what was persisted
+    /// when the download started. A stored validator that is now absent or
+    /// different counts as a change; without any stored validator the total
+    /// size is compared instead.
+    fn remote_changed(
+        &self,
+        persisted: &DlMeta,
+        new_total: Option<u64>,
+        new_etag: Option<&str>,
+        new_last_modified: Option<&str>,
+    ) -> bool {
+        if let Some(old) = &persisted.etag {
+            return new_etag.map(|n| n != old).unwrap_or(true);
+        }
+        if let Some(old) = &persisted.last_modified {
+            return new_last_modified.map(|n| n != old).unwrap_or(true);
+        }
+        match (persisted.total_size, new_total) {
+            (Some(old), Some(new)) => old != new,
+            _ => false,
+        }
     }
 
-    /// Persist the segment/connection count so a future resume reuses the
-    /// same layout. Preserves the created timestamp.
-    async fn persist_connections(&self, item: &HttpItem, n: usize) {
-        let meta_path = item.staging.join("meta.json");
-        let existing_created = if let Ok(raw) = fs::read_to_string(&meta_path).await {
-            serde_json::from_str::<DlMeta>(&raw)
-                .ok()
-                .map(|m| m.created_unix)
-        } else {
-            None
+    /// On resume, compare the freshly probed file against the persisted meta
+    /// and fail the item when the remote file changed, so stale `part.N` bytes
+    /// are never merged into a corrupt file. Staging is left intact for
+    /// inspection. Returns true when a change was detected.
+    async fn detect_remote_change(&self, item: &Arc<HttpItem>) -> bool {
+        let Some(persisted) = self.read_meta(item).await else {
+            return false;
         };
-        let meta = DlMeta {
-            url: item.url.clone(),
-            filename: item.filename(),
-            out_dir: item.out_dir.to_string_lossy().into_owned(),
-            total_size: *item.total_size.read().unwrap(),
-            connections: n,
-            created_unix: existing_created.unwrap_or(item.created_unix),
-            referer: item.referer.clone(),
-            cookie: item.cookie.clone(),
-            user_agent: item.user_agent.clone(),
-        };
-        if let Ok(raw) = serde_json::to_vec_pretty(&meta) {
-            let _ = fs::write(meta_path, raw).await;
+        let new_total = *item.total_size.read().unwrap();
+        let new_etag = item.etag.read().unwrap().clone();
+        let new_last_modified = item.last_modified.read().unwrap().clone();
+        if !self.remote_changed(
+            &persisted,
+            new_total,
+            new_etag.as_deref(),
+            new_last_modified.as_deref(),
+        ) {
+            return false;
         }
+        info!(
+            id = item.id,
+            name = %item.filename(),
+            "remote file changed since the download started; aborting resume to avoid corruption"
+        );
+        item.set_error(
+            "remote file changed since the download started; the partial download is stale (remove and re-add to fetch the new file)",
+        );
+        item.set_status(DlStatus::Failed);
+        true
     }
 }
 
@@ -1387,6 +1491,8 @@ mod tests {
             total_size: Some(200),
             connections: 2,
             created_unix: 12345,
+            etag: None,
+            last_modified: None,
             referer: None,
             cookie: None,
             user_agent: None,
@@ -1427,6 +1533,8 @@ mod tests {
             total_size: None,
             connections: 1,
             created_unix: 12345,
+            etag: None,
+            last_modified: None,
             referer: None,
             cookie: None,
             user_agent: None,
@@ -1472,6 +1580,8 @@ mod tests {
             total_size: Some(200),
             connections: 2,
             created_unix: 12345,
+            etag: None,
+            last_modified: None,
             referer: None,
             cookie: None,
             user_agent: None,
@@ -1518,6 +1628,8 @@ mod tests {
             total_size: Some(11), // "hello " (6) + "world" (5) = 11
             connections: 2,
             created_unix: 12345,
+            etag: None,
+            last_modified: None,
             referer: None,
             cookie: None,
             user_agent: None,
@@ -1566,6 +1678,8 @@ mod tests {
             total_size: Some(4), // "ab" (2) + "cd" (2) = 4
             connections: 2,
             created_unix: 12345,
+            etag: None,
+            last_modified: None,
             referer: None,
             cookie: None,
             user_agent: None,
@@ -1592,5 +1706,154 @@ mod tests {
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── remote change detection at resume (2.1) ───────────────────────
+
+    /// Build a persisted `DlMeta` plus a matching staging dir (with a `part.0`)
+    /// and register an in-memory item, so `detect_remote_change` has something
+    /// to read. Returns the registered item.
+    fn staged_item(
+        engine: &HttpEngine,
+        dir: &std::path::Path,
+        name: &str,
+        url: &str,
+        total_size: Option<u64>,
+        validators: (Option<&str>, Option<&str>),
+    ) -> Arc<HttpItem> {
+        let (etag, last_modified) = validators;
+        let sd = staging_dir(dir, name, url);
+        std::fs::create_dir_all(&sd).unwrap();
+        let meta = DlMeta {
+            url: url.to_string(),
+            filename: name.to_string(),
+            out_dir: dir.to_string_lossy().into_owned(),
+            total_size,
+            connections: 1,
+            created_unix: 12345,
+            etag: etag.map(str::to_string),
+            last_modified: last_modified.map(str::to_string),
+            referer: None,
+            cookie: None,
+            user_agent: None,
+        };
+        std::fs::write(
+            sd.join("meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(sd.join("part.0"), b"").unwrap();
+        register_test_item(engine, meta, sd)
+    }
+
+    #[test]
+    fn remote_unchanged_when_etag_matches() {
+        let (engine, _dir) = test_engine();
+        let old = DlMeta {
+            total_size: Some(100),
+            etag: Some("v1".into()),
+            ..empty_meta()
+        };
+        assert!(!engine.remote_changed(&old, Some(100), Some("v1"), Some("lm1")));
+    }
+
+    #[test]
+    fn remote_changed_when_etag_differs() {
+        let (engine, _dir) = test_engine();
+        let old = DlMeta {
+            total_size: Some(100),
+            etag: Some("v1".into()),
+            ..empty_meta()
+        };
+        assert!(engine.remote_changed(&old, Some(100), Some("v2"), None));
+        // Same total, same-size file, different bytes — the exact silent-
+        // corruption case: only the validator catches it.
+        assert!(engine.remote_changed(&old, Some(100), Some("v2"), Some("lm")));
+    }
+
+    #[test]
+    fn remote_changed_when_validator_disappears() {
+        let (engine, _dir) = test_engine();
+        let old = DlMeta {
+            etag: Some("v1".into()),
+            last_modified: Some("2024-01-01".into()),
+            ..empty_meta()
+        };
+        // Server stopped sending the ETag we had stored -> can't verify -> changed.
+        assert!(engine.remote_changed(&old, Some(100), None, None));
+    }
+
+    #[test]
+    fn remote_changed_on_total_size_only() {
+        let (engine, _dir) = test_engine();
+        // No stored validator anywhere: fall back to comparing sizes (30MB -> 45MB repro).
+        let old = DlMeta {
+            total_size: Some(100),
+            etag: None,
+            last_modified: None,
+            ..empty_meta()
+        };
+        assert!(engine.remote_changed(&old, Some(150), None, None));
+        assert!(!engine.remote_changed(&old, Some(100), None, None));
+    }
+
+    fn empty_meta() -> DlMeta {
+        DlMeta {
+            url: String::new(),
+            filename: String::new(),
+            out_dir: String::new(),
+            total_size: None,
+            connections: 1,
+            created_unix: 0,
+            etag: None,
+            last_modified: None,
+            referer: None,
+            cookie: None,
+            user_agent: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn detect_remote_change_fails_item_on_etag_mismatch() {
+        let (engine, dir) = test_engine();
+        let url = "http://127.0.0.1:1/remote.bin";
+        let item = staged_item(
+            &engine,
+            &dir,
+            "remote.bin",
+            url,
+            Some(100),
+            (Some("v1"), None),
+        );
+        // Probe now reports a different etag.
+        *item.total_size.write().unwrap() = Some(100);
+        *item.etag.write().unwrap() = Some("v2".into());
+        *item.last_modified.write().unwrap() = None;
+
+        let changed = engine.detect_remote_change(&item).await;
+        assert!(changed);
+        assert_eq!(item.status(), DlStatus::Failed);
+        // Staging is left intact (no wipe) for the user to inspect / retry.
+        assert!(item.staging.join("meta.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn detect_remote_change_allows_matching_resume() {
+        let (engine, dir) = test_engine();
+        let url = "http://127.0.0.1:1/remote-ok.bin";
+        let item = staged_item(
+            &engine,
+            &dir,
+            "remote-ok.bin",
+            url,
+            Some(100),
+            (Some("v1"), None),
+        );
+        *item.total_size.write().unwrap() = Some(100);
+        *item.etag.write().unwrap() = Some("v1".into());
+
+        let changed = engine.detect_remote_change(&item).await;
+        assert!(!changed);
+        assert_eq!(item.status(), DlStatus::Paused); // untouched by detection
     }
 }

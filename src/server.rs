@@ -89,6 +89,7 @@ async fn items(State(mgr): State<Arc<Manager>>) -> Json<Value> {
                 "id": i.id,
                 "kind": if i.kind == ItemKind::Http { "http" } else { "torrent" },
                 "name": i.name,
+                "category": i.category.label(),
                 "status": i.status,
                 "progress": i.progress,
                 "downloaded": i.downloaded,
@@ -96,6 +97,7 @@ async fn items(State(mgr): State<Arc<Manager>>) -> Json<Value> {
                 "speed_bps": i.speed_bps as u64,
                 "peers": i.peers,
                 "error": i.error,
+                "created": i.created,
             }))
             .collect::<Vec<_>>()
     ))
@@ -211,15 +213,20 @@ fn host_is_allowed(req: &axum::http::Request<axum::body::Body>) -> bool {
     else {
         return true;
     };
-    // Strip a trailing `:port` (handles `[::1]:4578` correctly).
-    let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+    // Strip a trailing `:port` — but only for `host:port` form, not a
+    // bracketed IPv6 literal like `[::1]` (there is no `:port` to strip).
+    let host = if host.ends_with(']') {
+        host
+    } else {
+        host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
+    };
     ALLOWED_HOSTS.contains(&host)
 }
 
 /// Middleware that rejects cross-origin and non-loopback requests. Only
-/// same-origin loopback (localhost/127.0.0.1) and `chrome-extension://`
-/// origins are allowed. This prevents arbitrary web pages from using the
-/// local API to trigger downloads.
+/// same-origin loopback (localhost/127.0.0.1) and extension origins
+/// (`chrome-extension://`, `moz-extension://`) are allowed. This prevents
+/// arbitrary web pages from using the local API to trigger downloads.
 async fn reject_cross_origin(
     req: axum::http::Request<axum::body::Body>,
     next: Next,
@@ -229,6 +236,7 @@ async fn reject_cross_origin(
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         && !origin.starts_with("chrome-extension://")
+        && !origin.starts_with("moz-extension://")
     {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -246,12 +254,11 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    /// Shared test manager — created once (librqbit binds a DHT port, so
-    /// creating multiple sessions in parallel fails).
+    /// A fresh manager per test: `for_test` uses a stub torrent engine (no real
+    /// librqbit session) and a unique temp dir, so tests never share or mutate
+    /// a single instance and can run in parallel.
     async fn test_app() -> Arc<Manager> {
-        use tokio::sync::OnceCell;
-        static MGR: OnceCell<Arc<Manager>> = OnceCell::const_new();
-        MGR.get_or_init(Manager::for_test).await.clone()
+        Manager::for_test().await
     }
 
     #[tokio::test]
@@ -347,7 +354,7 @@ mod tests {
     #[tokio::test]
     async fn download_accepts_valid_url() {
         let mgr = test_app().await;
-        let resp = app(mgr)
+        let resp = app(mgr.clone())
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -364,6 +371,23 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["kind"], "http");
         assert!(v["id"].is_number());
+
+        // The queued item is now visible to /items with its creation time.
+        let resp = app(mgr.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/items")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert!(arr[0]["created"].is_number());
+        assert_eq!(arr[0]["name"], "test.bin");
     }
 
     #[tokio::test]
@@ -415,6 +439,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn firefox_extension_origin_allowed() {
+        let mgr = test_app().await;
+        let resp = app(mgr)
+            .oneshot(
+                Request::builder()
+                    .uri("/status")
+                    .header("origin", "moz-extension://abc123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn bracketed_ipv6_host_without_port_allowed() {
+        let req = Request::builder()
+            .uri("/status")
+            .header("host", "[::1]")
+            .body(Body::empty())
+            .unwrap();
+        assert!(host_is_allowed(&req));
+        // With a port too.
+        let req = Request::builder()
+            .uri("/status")
+            .header("host", "[::1]:4578")
+            .body(Body::empty())
+            .unwrap();
+        assert!(host_is_allowed(&req));
+        // A non-loopback IPv6 must still be rejected.
+        let req = Request::builder()
+            .uri("/status")
+            .header("host", "[2001:db8::1]")
+            .body(Body::empty())
+            .unwrap();
+        assert!(!host_is_allowed(&req));
     }
 
     #[tokio::test]

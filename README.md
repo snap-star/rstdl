@@ -9,8 +9,10 @@ An **IDM-style download manager for the terminal**, written in Rust.
   are picked up automatically on the next launch.
 - 🧲 **Torrents & magnet links** — powered by [`librqbit`](https://github.com/ikatson/rqbit)
   (pure-Rust: DHT, uTP, PEX, fastresume). Torrents survive restarts and resume on their own.
-- 🖥️ **Interactive TUI** — a full-screen dashboard with live progress bars, speeds, ETAs,
-  peer counts, pause/resume/delete, and an input bar for pasting URLs or magnets.
+- 🖥️ **Interactive TUI** — a tabbed dashboard (All / Downloads / Torrents) with a proper
+  table: file name, category, added date, status, progress bar, size, speed + ETA, and peer
+  counts, all sortable by column. Pause/resume/delete and an input bar for pasting URLs or
+  magnets.
 - 🌐 **Browser trigger** — while rstdl is running it exposes a small local HTTP API; a
   bundled Chrome extension (Manifest V3) intercepts downloads and hands them to rstdl.
 
@@ -81,6 +83,9 @@ rstdl config                       print config & state paths
 
 | Key | Action |
 | --- | ------ |
+| `1` / `2` / `3` | switch tab: All / Downloads / Torrents |
+| `o` | cycle the sort column (name → category → date → status → progress → size → speed) |
+| `O` | toggle sort direction (ascending / descending) |
 | `a` | add a URL / magnet / `.torrent` (paste into the input bar) |
 | `p` / `Enter` | pause / resume the selected item |
 | `s` | stop seeding all completed torrents |
@@ -91,6 +96,33 @@ rstdl config                       print config & state paths
 | `↑`/`↓` or `j`/`k` | move the selection |
 | `g` / `G` | jump to top / bottom |
 | `q` / `Esc` | quit (downloads stay resumable) |
+
+### The table
+
+Each tab is a columnar table:
+
+| Column | Meaning |
+| ------ | ------- |
+| `#` | kind icon — `↓` HTTP, `◎` torrent (All tab only) |
+| `NAME` | file name (truncated in the middle when long) |
+| `CATEGORY` | inferred from the file extension: Video, Audio, Image, Docs, Archive, App, Other |
+| `ADDED` | download date (`YYYY-MM-DD HH:MM`, local timezone) |
+| `STATUS` | e.g. Downloading, Paused, Completed, Seeding, Failed |
+| `PROGRESS` | bar + percentage |
+| `SIZE` | downloaded / total |
+| `SPEED` | down/up speed, plus **ETA** for active downloads |
+| `PEERS` | connected peers (torrents; `—` for HTTP) |
+
+Notes:
+
+- Categories are purely cosmetic — a column grouping by file type. `Other` covers
+  unrecognized extensions and folder-style torrent names.
+- The `ADDED` time for HTTP items is the queued timestamp. Torrents don't report one,
+  so it's approximated from the file/folder mtime in the download directory; `—` is shown
+  until the torrent has written something to disk.
+- Sorting is stable: ties are broken by item id, and rows without an `ADDED` date always
+  stay at the bottom whichever direction is active. The active tab + sort are shown in the
+  table's title and the footer.
 
 ---
 
@@ -128,7 +160,10 @@ curl -X POST http://127.0.0.1:4578/torrent \
 
 API endpoints: `POST /download`, `POST /torrent` (JSON `{url}` or raw `.torrent` bytes),
 `POST /stop-seeding` (pause all seeding torrents), `GET /status`, `GET /items`,
-`GET /events?since=N` (notification history).
+`GET /events?since=N` (notification history). Each `/items` entry carries `id`, `kind`,
+`name`, `category` (Video/Audio/Image/Docs/Archive/App/Other), `status`, `progress`,
+`downloaded`, `total`, `speed_bps`, `peers`, `error` and `created` (unix seconds, `null`
+for torrents without on-disk data yet).
 
 ---
 
@@ -204,7 +239,6 @@ kind_torrent  = "magenta"     # ◎ icon
 name          = "white"       # item names
 progress      = "yellow"      # progress bar while downloading
 progress_done = "green"       # progress bar at 100%
-percent       = "light_blue"  # percentages
 status_done   = "green"       # Completed / Seeding
 status_paused = "yellow"      # Paused
 status_error  = "red"         # Failed / Error

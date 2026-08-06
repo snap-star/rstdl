@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use tracing::info;
 
 use crate::config::Config;
@@ -15,6 +15,12 @@ use crate::httpdl::{DlStatus, HttpEngine};
 use crate::notify::{self, Notifier};
 use crate::torrents::TorrentEngine;
 use crate::util;
+
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+
+#[cfg(test)]
+static TEST_MGR_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemKind {
@@ -28,6 +34,8 @@ pub struct UiItem {
     pub id: usize,
     pub kind: ItemKind,
     pub name: String,
+    /// Coarse type inferred from the file extension.
+    pub category: util::Category,
     pub status: String,
     pub progress: f32,
     pub downloaded: u64,
@@ -87,7 +95,20 @@ impl Manager {
         let out_dir = cfg.download_dir();
         std::fs::create_dir_all(&out_dir)?;
         let torrent_state = Config::torrent_state_dir();
-        let torrents = Arc::new(TorrentEngine::new(out_dir.clone(), torrent_state).await?);
+        let torrents = Arc::new(
+            TorrentEngine::new(out_dir.clone(), torrent_state)
+                .await
+                .context("error creating torrent engine")?,
+        );
+        Self::new_with(cfg, torrents).await
+    }
+
+    /// Build a [`Manager`] around an existing torrent engine. Kept separate so
+    /// tests can inject a stub engine instead of spinning up a real librqbit
+    /// session.
+    pub async fn new_with(cfg: Config, torrents: Arc<TorrentEngine>) -> Result<Arc<Self>> {
+        let out_dir = cfg.download_dir();
+        std::fs::create_dir_all(&out_dir)?;
         let http = Arc::new(HttpEngine::new(Arc::new(cfg.clone()))?);
 
         let events = Arc::new(EventLog {
@@ -128,17 +149,21 @@ impl Manager {
         Ok(mgr)
     }
 
-    /// Build a lightweight [`Manager`] for unit tests. Uses a fresh temp dir
-    /// and creates real (but idle) HTTP + torrent engines.
+    /// Build a lightweight [`Manager`] for unit tests with a fresh temp dir and
+    /// a stub torrent engine (no real librqbit session). Each call gets its own
+    /// manager so parallel tests never share a mutated instance.
     #[cfg(test)]
     pub async fn for_test() -> Arc<Self> {
-        let dir = std::env::temp_dir().join(format!("rstdl-mgr-test-{}", std::process::id()));
+        let n = TEST_MGR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rstdl-mgr-test-{}-{}", std::process::id(), n));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = Config {
             download_dir: dir.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        Self::new(cfg).await.expect("test manager")
+        Self::new_with(cfg, Arc::new(TorrentEngine::stub()))
+            .await
+            .expect("test manager")
     }
 
     /// Add a URL or magnet link, auto-detecting the type.
@@ -193,8 +218,10 @@ impl Manager {
     }
 
     /// Unified snapshot, active items first.
+    /// Unified snapshot, active items first.
     pub fn snapshot(&self) -> Vec<UiItem> {
         let mut out: Vec<UiItem> = Vec::new();
+        let out_dir = self.cfg.download_dir();
         for item in self.http.items() {
             let (downloaded, total) = item.progress();
             let status = item.status();
@@ -202,6 +229,7 @@ impl Manager {
                 id: item.id,
                 kind: ItemKind::Http,
                 name: item.filename(),
+                category: util::category_from_name(&item.filename()),
                 status: status.label().to_string(),
                 progress: total
                     .map(|t| {
@@ -237,7 +265,8 @@ impl Manager {
             out.push(UiItem {
                 id: t.id,
                 kind: ItemKind::Torrent,
-                name: t.name,
+                name: t.name.clone(),
+                category: util::category_from_name(&t.name),
                 status: state,
                 progress,
                 downloaded: t.progress_bytes,
@@ -247,7 +276,7 @@ impl Manager {
                 peers: Some(t.peers),
                 error: t.error,
                 is_paused: t.is_paused,
-                created: None,
+                created: torrent_created(&out_dir, &t.name),
             });
         }
         out.sort_by_key(|i| {
@@ -360,12 +389,7 @@ impl Manager {
 
     /// Pause all finished torrents that are currently seeding.
     pub async fn stop_seeding(&self) -> Result<usize> {
-        let count = self.torrents.stop_seeding().await?;
-        if count > 0 {
-            self.events
-                .push(format!("Stopped seeding {count} torrent(s)"));
-        }
-        Ok(count)
+        self.torrents.stop_seeding().await
     }
 
     pub fn server_url(&self) -> String {
@@ -377,6 +401,20 @@ impl Manager {
         self.http.shutdown();
         self.torrents.stop().await;
     }
+}
+
+/// Approximate a torrent's "added" date from the mtime of the file/folder it
+/// landed in the download directory. Torrents report no creation time, so this
+/// is the best on-disk guess; `None` (and thus a `—` in the table) when the
+/// file isn't there yet.
+fn torrent_created(out_dir: &Path, name: &str) -> Option<u64> {
+    let path = out_dir.join(name);
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    let secs = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(secs)
 }
 
 #[cfg(test)]
@@ -420,6 +458,7 @@ mod tests {
                 id: 2,
                 kind: ItemKind::Http,
                 name: "b".into(),
+                category: util::Category::Other,
                 status: "Completed".into(),
                 progress: 1.0,
                 downloaded: 100,
@@ -435,6 +474,7 @@ mod tests {
                 id: 1,
                 kind: ItemKind::Http,
                 name: "a".into(),
+                category: util::Category::Other,
                 status: "Downloading".into(),
                 progress: 0.5,
                 downloaded: 50,
@@ -450,6 +490,7 @@ mod tests {
                 id: 3,
                 kind: ItemKind::Torrent,
                 name: "c".into(),
+                category: util::Category::Other,
                 status: "Seeding".into(),
                 progress: 1.0,
                 downloaded: 200,

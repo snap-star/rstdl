@@ -181,6 +181,62 @@ pub fn is_torrent_url(url: &str) -> bool {
     url.split('?').next().unwrap_or(url).ends_with(".torrent")
 }
 
+/// A coarse grouping of a downloaded file by its type, inferred from the file
+/// extension. Used as a column in the TUI table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    Video,
+    Audio,
+    Image,
+    Docs,
+    Archive,
+    App,
+    Other,
+}
+
+impl Category {
+    /// Human-readable label for the table column.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Image => "Image",
+            Self::Docs => "Docs",
+            Self::Archive => "Archive",
+            Self::App => "App",
+            Self::Other => "Other",
+        }
+    }
+}
+
+/// Infer a file's [`Category`] from its filename or URL (by lower-cased
+/// extension). Names without a recognizable extension (or folder-like torrent
+/// names) fall back to [`Category::Other`].
+pub fn category_from_name(name: &str) -> Category {
+    let base = name.split('?').next().unwrap_or(name);
+    let ext = match base.rfind('.') {
+        Some(i) => base[i + 1..].to_ascii_lowercase(),
+        None => return Category::Other,
+    };
+    let ext = ext.trim();
+    match ext {
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "flv" | "wmv" | "mpg" | "mpeg" | "m4v" | "ts"
+        | "m2ts" => Category::Video,
+        "mp3" | "flac" | "wav" | "aac" | "ogg" | "opus" | "m4a" | "wma" | "mid" | "midi" => {
+            Category::Audio
+        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tif" | "tiff"
+        | "heic" => Category::Image,
+        "pdf" | "txt" | "md" | "doc" | "docx" | "odt" | "rtf" | "xls" | "xlsx" | "csv" | "ppt"
+        | "pptx" | "epub" | "mobi" | "tex" => Category::Docs,
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "tgz" | "tbz2" | "zst" | "lz"
+        | "iso" | "cab" => Category::Archive,
+        "exe" | "msi" | "apk" | "dmg" | "bin" | "appimage" | "deb" | "rpm" | "jar" | "sh"
+        | "bat" | "ps1" => Category::App,
+        _ => Category::Other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +284,26 @@ mod tests {
             human_speed(4.5 * 1000.0 * 1000.0, Units::Decimal),
             "4.5 MB/s"
         );
+    }
+
+    #[test]
+    fn category_from_name_infers_known_extensions() {
+        assert_eq!(category_from_name("movie.mkv"), Category::Video);
+        assert_eq!(category_from_name("song.MP3"), Category::Audio);
+        assert_eq!(category_from_name("photo.jpeg"), Category::Image);
+        assert_eq!(category_from_name("paper.pdf"), Category::Docs);
+        assert_eq!(category_from_name("bundle.tar.gz"), Category::Archive);
+        assert_eq!(category_from_name("setup.exe"), Category::App);
+    }
+
+    #[test]
+    fn category_from_name_falls_back_and_strips_query() {
+        assert_eq!(category_from_name("noext"), Category::Other);
+        assert_eq!(
+            category_from_name("archive.tar.gz?download=1"),
+            Category::Archive
+        );
+        assert_eq!(category_from_name(""), Category::Other);
+        assert_eq!(category_from_name(".hidden"), Category::Other);
     }
 }

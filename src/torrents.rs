@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::{
@@ -39,7 +39,9 @@ impl TorrentView {
 }
 
 pub struct TorrentEngine {
-    pub session: Arc<Session>,
+    /// `None` only in test mode (`stub()`), so unit tests never bind a real
+    /// librqbit session (which grabs DHT ports and can collide in parallel CI).
+    session: Option<Arc<Session>>,
 }
 
 impl TorrentEngine {
@@ -60,12 +62,24 @@ impl TorrentEngine {
         )
         .await
         .context("error creating torrent session")?;
-        Ok(Self { session })
+        Ok(Self {
+            session: Some(session),
+        })
+    }
+
+    /// A test double with no backing session. Any torrent operation errors out
+    /// and `snapshot()` is empty, which is all the server/manager unit tests
+    /// need.
+    #[cfg(test)]
+    pub fn stub() -> Self {
+        Self { session: None }
     }
 
     async fn add_torrent(&self, add: AddTorrent<'_>) -> Result<usize> {
-        let resp = self
-            .session
+        let Some(session) = &self.session else {
+            bail!("torrent engine is disabled in test mode");
+        };
+        let resp = session
             .add_torrent(
                 add,
                 Some(AddTorrentOptions {
@@ -103,7 +117,10 @@ impl TorrentEngine {
 
     /// Collect a snapshot of all managed torrents.
     pub fn snapshot(&self) -> Vec<TorrentView> {
-        self.session.with_torrents(|it| {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        session.with_torrents(|it| {
             it.map(|(id, handle)| {
                 let stats = handle.stats();
                 let live = stats.live.as_ref();
@@ -133,29 +150,36 @@ impl TorrentEngine {
     }
 
     pub async fn pause(&self, id: usize) -> Result<()> {
-        let handle = self
-            .session
+        let Some(session) = &self.session else {
+            bail!("torrent engine is disabled in test mode");
+        };
+        let handle = session
             .get(TorrentIdOrHash::Id(id))
             .context("torrent not found")?;
-        self.session
+        session
             .pause(&handle)
             .await
             .context("error pausing torrent")
     }
 
     pub async fn resume(&self, id: usize) -> Result<()> {
-        let handle = self
-            .session
+        let Some(session) = &self.session else {
+            bail!("torrent engine is disabled in test mode");
+        };
+        let handle = session
             .get(TorrentIdOrHash::Id(id))
             .context("torrent not found")?;
-        self.session
+        session
             .unpause(&handle)
             .await
             .context("error resuming torrent")
     }
 
     pub async fn remove(&self, id: usize, delete_files: bool) -> Result<()> {
-        self.session
+        let Some(session) = &self.session else {
+            bail!("torrent engine is disabled in test mode");
+        };
+        session
             .delete(TorrentIdOrHash::Id(id), delete_files)
             .await
             .context("error removing torrent")
@@ -164,7 +188,10 @@ impl TorrentEngine {
     /// Pause all finished torrents that are currently seeding.
     /// Returns the number of torrents paused.
     pub async fn stop_seeding(&self) -> Result<usize> {
-        let ids: Vec<usize> = self.session.with_torrents(|it| {
+        let Some(session) = &self.session else {
+            return Ok(0);
+        };
+        let ids: Vec<usize> = session.with_torrents(|it| {
             it.filter(|(_, h)| h.stats().finished && !h.is_paused())
                 .map(|(id, _)| id)
                 .collect()
@@ -179,6 +206,8 @@ impl TorrentEngine {
     }
 
     pub async fn stop(&self) {
-        self.session.stop().await;
+        if let Some(session) = &self.session {
+            session.stop().await;
+        }
     }
 }
